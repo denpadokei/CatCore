@@ -1327,6 +1327,82 @@ namespace CatCoreTests
 			authService.LocalAuthorizationError.Should().Contain("access_denied").And.NotContain("replayed");
 		}
 
+		[Fact]
+		public async Task SuccessfulValidationWithNearExpiryTokenRefreshesProactively()
+		{
+			SeedCredentials("near-expiry-access", "old-refresh", DateTimeOffset.Now.AddMinutes(4.5), TwitchTokenSources.LocalDeviceCode);
+
+			var tokenRequestCount = 0;
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return JsonResponse(ValidationJson());
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					tokenRequestCount++;
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, null);
+
+			var loggedInUser = await authService.FetchLoggedInUserInfoWithRefresh();
+
+			loggedInUser.Should().NotBeNull();
+			loggedInUser!.Value.LoginName.Should().Be("tester");
+			tokenRequestCount.Should().Be(1);
+			authService.AccessToken.Should().Be("new-access");
+			authService.TokenIsValid.Should().BeTrue();
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.AccessToken.Should().Be("new-access");
+			storedCredentials.RefreshToken.Should().Be("new-refresh");
+		}
+
+		[Fact]
+		public async Task NearExpiryValidationKeepsTheValidatedUserWhenTheProactiveRefreshFailsTransiently()
+		{
+			SeedCredentials("near-expiry-access", "old-refresh", DateTimeOffset.Now.AddMinutes(4.5), TwitchTokenSources.LocalDeviceCode);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return JsonResponse(ValidationJson());
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, null);
+
+			var loggedInUser = await authService.FetchLoggedInUserInfoWithRefresh();
+
+			loggedInUser.Should().NotBeNull();
+			authService.AccessToken.Should().Be("near-expiry-access");
+			authService.Status.Should().NotBe(AuthenticationStatus.Unauthorized);
+		}
+
+		[Fact]
+		public async Task ValidateAccessTokenWithEmptyCredentialsReturnsNull()
+		{
+			var handler = new StubHttpMessageHandler((request, _) => new HttpResponseMessage(HttpStatusCode.OK));
+			var authService = CreateAuthService(handler, null);
+
+			var validationResult = await authService.ValidateAccessToken(TwitchCredentials.Empty());
+
+			validationResult.Should().BeNull();
+			handler.Requests.Should().BeEmpty();
+		}
+
 		private static string ExtractState(string authorizationUrl)
 		{
 			var match = Regex.Match(authorizationUrl, "[?&]state=([0-9a-f]+)");

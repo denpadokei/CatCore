@@ -525,14 +525,23 @@ namespace CatCore.Services.Twitch
 						_loggedInUser?.Scopes == null ? "<none>" : string.Join(",", _loggedInUser.Value.Scopes));
 					if (validationOutcome == TokenValidationOutcome.Valid || validationOutcome == TokenValidationOutcome.StaleIgnored)
 					{
+						if (!TokenIsValid)
+						{
+							var refreshed = await RefreshTokens(force: true).ConfigureAwait(false);
+							if (!refreshed && Status != AuthenticationStatus.Unauthorized)
+							{
+								ScheduleForcedRefresh(FAILED_REFRESH_RETRY_DELAY);
+							}
+						}
+
 						return _loggedInUser;
 					}
 
 					_logger.Information("Refreshing tokens");
-					var refreshed = validationOutcome == TokenValidationOutcome.PersistenceFailed
+					var refreshSucceeded = validationOutcome == TokenValidationOutcome.PersistenceFailed
 						? await RefreshTokens().ConfigureAwait(false)
 						: await RefreshTokens(force: true).ConfigureAwait(false);
-					if (!refreshed)
+					if (!refreshSucceeded)
 					{
 						if (Status != AuthenticationStatus.Unauthorized)
 						{
@@ -547,6 +556,10 @@ namespace CatCore.Services.Twitch
 				catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException || ex is JsonException || ex is NotSupportedException)
 				{
 					_logger.Error(ex, "An error occurred while trying to validate/refresh the Twitch tokens. Make sure an active internet connection is available");
+					if (HasTokens && Status != AuthenticationStatus.Unauthorized)
+					{
+						ScheduleForcedRefresh(FAILED_REFRESH_RETRY_DELAY);
+					}
 				}
 			}
 			else
@@ -1226,7 +1239,7 @@ namespace CatCore.Services.Twitch
 		{
 			if (string.IsNullOrWhiteSpace(credentials.AccessToken))
 			{
-				return TokenValidationOutcome.StaleIgnored;
+				return TokenValidationOutcome.Rejected;
 			}
 
 			using var responseMessage = await _exceptionRetryPolicy
@@ -1350,7 +1363,6 @@ namespace CatCore.Services.Twitch
 				: credentials))
 			{
 				_logger.Error("Could not persist the validated Twitch credentials. The credentials only exist in memory and will be lost on restart");
-				_loggedInUser = null;
 				return TokenValidationOutcome.PersistenceFailed;
 			}
 
