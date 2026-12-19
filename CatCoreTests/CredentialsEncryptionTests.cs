@@ -372,6 +372,34 @@ namespace CatCoreTests
 			GetUnixPermissions(CredentialsFilePath).Should().Be("600");
 		}
 
+		[Fact]
+		public void UnixCredentialsDataDirectoryIsRestrictedToOwnerBeforeTempFilesAreCreated()
+		{
+			if (IsWindows)
+			{
+				return; // chmod-based hardening only applies on Unix-like platforms.
+			}
+
+			// Simulate an existing data directory created with a permissive umask; loading must harden it.
+			UnixChmod(_dataPath, 0x1ED /* 0755 octal */).Should().Be(0);
+			GetUnixPermissions(_dataPath).Should().Be("755");
+
+			var provider = CreateProvider(new PlaintextCredentialsProtector());
+			GetUnixPermissions(_dataPath).Should().Be("700");
+
+			// Storing must harden the directory again before writing temp files into it.
+			UnixChmod(_dataPath, 0x1ED).Should().Be(0);
+			provider.TryUpdate(new TestCredentials("unix-access-token-2", "unix-refresh-token-2")).Should().BeTrue();
+			GetUnixPermissions(_dataPath).Should().Be("700");
+			GetUnixPermissions(CredentialsFilePath).Should().Be("600");
+
+			// A newly created data directory (for example after cleanup) is restricted as well.
+			Directory.Delete(_dataPath, recursive: true);
+			provider.TryUpdate(new TestCredentials("unix-access-token-3", "unix-refresh-token-3")).Should().BeTrue();
+			GetUnixPermissions(_dataPath).Should().Be("700");
+			GetUnixPermissions(CredentialsFilePath).Should().Be("600");
+		}
+
 		public void Dispose()
 		{
 			try

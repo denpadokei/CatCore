@@ -577,7 +577,7 @@
 			ApplyTwitchState(body, true);
 
 			ApplyLocalAuthorizationState(body);
-			if (IsLocalAuthorizationPending(body) && body["LoggedIn"] !== true) {
+			if (ShouldContinueLocalAuthorizationPolling(body)) {
 				StartLocalAuthorizationPolling();
 			} else {
 				StopLocalAuthorizationPolling();
@@ -645,9 +645,12 @@
 	// Local (device code) Twitch authorization fallback
 	const localAuthorizationPollIntervalMs = 3000;
 	const localAuthorizationMaxPollFailures = 5;
+	const localAuthorizationMaxCompletionPolls = 10;
 	let localAuthorizationPollTimer = null;
 	let localAuthorizationPollFailures = 0;
 	let lastDisplayedLocalAuthorizationError = null;
+	let localAuthorizationPendingObserved = false;
+	let localAuthorizationCompletionPolls = 0;
 
 	function IsEmptyString(value) {
 		return value === null || value === undefined || String(value).trim().length === 0;
@@ -669,6 +672,36 @@
 
 	function IsLocalAuthorizationPending(body) {
 		return body["LocalAuthorizationPending"] === true;
+	}
+
+	// Keeps polling briefly after a device login completed while the portal is still waiting
+	// for the post-login validation to report the logged-in user. Bounded so it cannot loop
+	// forever when the validation keeps failing.
+	function ShouldContinueLocalAuthorizationPolling(body) {
+		const pending = IsLocalAuthorizationPending(body);
+		const loggedIn = body["LoggedIn"] === true;
+		const hasError = !IsEmptyString(body["LocalAuthorizationError"]);
+
+		if (pending) {
+			localAuthorizationPendingObserved = true;
+			localAuthorizationCompletionPolls = 0;
+		}
+
+		if (pending && !loggedIn) {
+			return true;
+		}
+
+		if (!loggedIn && !hasError && localAuthorizationPendingObserved && localAuthorizationCompletionPolls < localAuthorizationMaxCompletionPolls) {
+			localAuthorizationCompletionPolls++;
+			return true;
+		}
+
+		if (loggedIn || hasError) {
+			localAuthorizationPendingObserved = false;
+			localAuthorizationCompletionPolls = 0;
+		}
+
+		return false;
 	}
 
 	function ApplyLocalAuthorizationState(body) {
@@ -810,7 +843,7 @@
 			ApplyTwitchState(body, false);
 			ApplyLocalAuthorizationState(body);
 
-			if (IsLocalAuthorizationPending(body) && body["LoggedIn"] !== true) {
+			if (ShouldContinueLocalAuthorizationPolling(body)) {
 				ScheduleLocalAuthorizationPoll();
 			} else {
 				StopLocalAuthorizationPolling();

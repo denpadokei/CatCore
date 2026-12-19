@@ -183,8 +183,21 @@ namespace CatCore.Services.Twitch
 				lock (_deviceAuthorizationStateLock)
 				{
 					var pendingDeviceAuthorization = _pendingDeviceAuthorization;
-					if (pendingDeviceAuthorization == null || pendingDeviceAuthorization.ExpiresAt <= DateTimeOffset.Now)
+					if (pendingDeviceAuthorization == null)
 					{
+						return null;
+					}
+
+					if (pendingDeviceAuthorization.ExpiresAt <= DateTimeOffset.Now)
+					{
+						// Expiry must be observable atomically with the pending flag disappearing:
+						// the portal stops polling as soon as the pending authorization is null and
+						// would otherwise never learn that the login expired.
+						if (string.IsNullOrWhiteSpace(_lastDeviceAuthorizationError))
+						{
+							_lastDeviceAuthorizationError = "the authorization did not complete in time";
+						}
+
 						return null;
 					}
 
@@ -213,11 +226,18 @@ namespace CatCore.Services.Twitch
 			var userAgent = $"{nameof(CatCore)}/{libraryVersion.ToString(3)}";
 
 			_twitchAuthClient = CreateTwitchAuthClient(userAgent, httpMessageHandler);
-			_catCoreAuthClient = TryCreateCatCoreAuthClient(constants.CatCoreAuthServerUri, userAgent, httpMessageHandler);
+			_catCoreAuthClient = TryCreateCatCoreAuthClient(constants.CatCoreAuthServerUri, userAgent, httpMessageHandler, out var authBackendRejectionReason);
 
 			if (_catCoreAuthClient == null)
 			{
-				_logger.Warning("No usable CatCore auth back-end URI is configured; Twitch authorization will happen locally through the device code flow, which does not require a client secret");
+				if (authBackendRejectionReason != null)
+				{
+					_logger.Warning("{Reason}; Twitch authorization will happen locally through the device code flow, which does not require a client secret", authBackendRejectionReason);
+				}
+				else
+				{
+					_logger.Warning("No usable CatCore auth back-end URI is configured; Twitch authorization will happen locally through the device code flow, which does not require a client secret");
+				}
 			}
 
 			_exceptionRetryPolicy = Policy<HttpResponseMessage>
@@ -244,8 +264,9 @@ namespace CatCore.Services.Twitch
 			return twitchAuthClient;
 		}
 
-		private static HttpClient? TryCreateCatCoreAuthClient(string? serverUri, string userAgent, HttpMessageHandler? httpMessageHandler)
+		private static HttpClient? TryCreateCatCoreAuthClient(string? serverUri, string userAgent, HttpMessageHandler? httpMessageHandler, out string? rejectionReason)
 		{
+			rejectionReason = null;
 			if (string.IsNullOrWhiteSpace(serverUri) || !Uri.TryCreate(serverUri, UriKind.Absolute, out var baseAddress))
 			{
 				return null;
@@ -256,6 +277,7 @@ namespace CatCore.Services.Twitch
 			if (!string.Equals(baseAddress.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
 			    && !(string.Equals(baseAddress.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) && baseAddress.IsLoopback))
 			{
+				rejectionReason = "The configured CatCore auth back-end URI was rejected because it uses an insecure scheme; only HTTPS is accepted (plain HTTP is allowed only for loopback addresses)";
 				return null;
 			}
 
@@ -495,15 +517,29 @@ namespace CatCore.Services.Twitch
 
 				try
 				{
-					var validateAccessToken = await ValidateAccessToken(Credentials, false).ConfigureAwait(false);
-					_logger.Information("Validated token: Is valid: {IsValid}, Is refreshable: {IsRefreshable}, Scopes: {Scopes}",
-						validateAccessToken != null && TokenIsValid,
+					var validationOutcome = await ValidateAccessTokenWithOutcome(Credentials, resetDataOnFailure: false, isPostRefreshValidation: false).ConfigureAwait(false);
+					_logger.Information("Validated token: Outcome: {Outcome}, Is valid: {IsValid}, Is refreshable: {IsRefreshable}, Scopes: {Scopes}",
+						validationOutcome,
+						validationOutcome == TokenValidationOutcome.Valid && TokenIsValid,
 						Credentials.RefreshToken != null,
-						validateAccessToken?.Scopes == null ? "<none>" : string.Join(",", validateAccessToken.Value.Scopes));
-					if (validateAccessToken == null || !TokenIsValid)
+						_loggedInUser?.Scopes == null ? "<none>" : string.Join(",", _loggedInUser.Value.Scopes));
+					if (validationOutcome == TokenValidationOutcome.Valid || validationOutcome == TokenValidationOutcome.StaleIgnored)
 					{
-						_logger.Information("Refreshing tokens");
-						await RefreshTokens(force: true).ConfigureAwait(false);
+						return _loggedInUser;
+					}
+
+					_logger.Information("Refreshing tokens");
+					var refreshed = validationOutcome == TokenValidationOutcome.PersistenceFailed
+						? await RefreshTokens().ConfigureAwait(false)
+						: await RefreshTokens(force: true).ConfigureAwait(false);
+					if (!refreshed)
+					{
+						if (Status != AuthenticationStatus.Unauthorized)
+						{
+							ScheduleForcedRefresh(FAILED_REFRESH_RETRY_DELAY);
+						}
+
+						return null;
 					}
 
 					return _loggedInUser;
@@ -524,6 +560,18 @@ namespace CatCore.Services.Twitch
 		public void ReportAuthorizationError(string? message)
 		{
 			SetAuthorizationError(message);
+		}
+
+		public bool ReportAuthorizationErrorForPendingState(string? state, string? message)
+		{
+			if (!TryConsumeAuthorizationState(state))
+			{
+				_logger.Warning("Ignoring an authorization error callback because the OAuth state is missing or does not match the state of the login that was started");
+				return false;
+			}
+
+			SetAuthorizationError(message);
+			return true;
 		}
 
 		private void SetAuthorizationError(string? message)
@@ -1160,17 +1208,25 @@ namespace CatCore.Services.Twitch
 
 		public async Task<ValidationResponse?> ValidateAccessToken(TwitchCredentials credentials, bool resetDataOnFailure = true)
 		{
+			var outcome = await ValidateAccessTokenWithOutcome(credentials, resetDataOnFailure, isPostRefreshValidation: false).ConfigureAwait(false);
+			return outcome == TokenValidationOutcome.Valid || outcome == TokenValidationOutcome.StaleIgnored
+				? _loggedInUser
+				: null;
+		}
+
+		private async Task<TokenValidationOutcome> ValidateAccessTokenWithOutcome(TwitchCredentials credentials, bool resetDataOnFailure, bool isPostRefreshValidation)
+		{
 			// Serialize the validation result with token rotation so a validation that started before a
 			// refresh cannot overwrite the freshly rotated credentials.
 			using var _ = await Synchronization.LockAsync(_refreshLocker).ConfigureAwait(false);
-			return await ValidateAccessTokenCore(credentials, resetDataOnFailure).ConfigureAwait(false);
+			return await ValidateAccessTokenCore(credentials, resetDataOnFailure, isPostRefreshValidation).ConfigureAwait(false);
 		}
 
-		private async Task<ValidationResponse?> ValidateAccessTokenCore(TwitchCredentials credentials, bool resetDataOnFailure = true)
+		private async Task<TokenValidationOutcome> ValidateAccessTokenCore(TwitchCredentials credentials, bool resetDataOnFailure, bool isPostRefreshValidation)
 		{
 			if (string.IsNullOrWhiteSpace(credentials.AccessToken))
 			{
-				return null;
+				return TokenValidationOutcome.StaleIgnored;
 			}
 
 			using var responseMessage = await _exceptionRetryPolicy
@@ -1182,41 +1238,73 @@ namespace CatCore.Services.Twitch
 				})
 				.ConfigureAwait(false);
 
+			// A validation started before a newer login must not mutate, cancel or schedule anything.
+			if (IsStaleCredentials(credentials))
+			{
+				_logger.Verbose("Ignoring a stale token validation result because the current credentials changed while validating");
+				return TokenValidationOutcome.StaleIgnored;
+			}
+
 			if (!responseMessage.IsSuccessStatusCode)
 			{
 				var isTransient = IsTransientValidationFailure(responseMessage.StatusCode);
-				if (resetDataOnFailure || !isTransient)
+				if (isTransient)
 				{
 					if (resetDataOnFailure)
 					{
 						if (!UpdateCredentials(TwitchCredentials.Empty()))
 						{
-							_logger.Error("Could not persist the cleared Twitch credentials after a rejected token validation. The credentials may reappear after a restart");
+							_logger.Error("Could not persist the cleared Twitch credentials after a failed token validation. The credentials may reappear after a restart");
 						}
 
 						_loggedInUser = null;
 						CancelForcedRefresh();
 						Status = AuthenticationStatus.Unauthorized;
+						return TokenValidationOutcome.TransientFailure;
 					}
-					else
-					{
-						// A permanent validation rejection of a token pair (for example one that was
-						// just rotated) cannot be recovered from; ask the user to authorize again.
-						MarkValidationRejected();
-					}
-				}
-				else
-				{
+
 					// A fresh token pair is already persisted: a temporary /validate failure must
 					// not report a logout or stop the refresh schedule.
 					_logger.Warning("Twitch token validation returned a temporary status {StatusCode}; keeping the current session", responseMessage.StatusCode);
 					ScheduleForcedRefresh();
+					return TokenValidationOutcome.TransientFailure;
 				}
 
-				return null;
+				if (resetDataOnFailure)
+				{
+					if (!UpdateCredentials(TwitchCredentials.Empty()))
+					{
+						_logger.Error("Could not persist the cleared Twitch credentials after a rejected token validation. The credentials may reappear after a restart");
+					}
+
+					_loggedInUser = null;
+					CancelForcedRefresh();
+					Status = AuthenticationStatus.Unauthorized;
+					return TokenValidationOutcome.Rejected;
+				}
+
+				if (isPostRefreshValidation || string.IsNullOrWhiteSpace(Credentials.RefreshToken))
+				{
+					// Post-rotation validation rejecting the new pair (or a token without any
+					// refresh token) is permanent; ask the user to authorize again.
+					MarkValidationRejected();
+					return TokenValidationOutcome.Rejected;
+				}
+
+				// Ordinary validation of an existing session: a non-transient rejection (typically
+				// 401) usually means the access token expired. Keep the refresh token and let the
+				// caller refresh instead of permanently rejecting the token pair.
+				_logger.Warning("Twitch token validation rejected the access token with status {StatusCode}; attempting a token refresh while the refresh token is still present", responseMessage.StatusCode);
+				return TokenValidationOutcome.Rejected;
 			}
 
 			var validationResponse = await responseMessage.Content.ReadFromJsonAsync(TwitchAuthSerializerContext.Default.ValidationResponse).ConfigureAwait(false);
+			if (IsStaleCredentials(credentials))
+			{
+				_logger.Verbose("Ignoring a stale token validation result because the current credentials changed while validating");
+				return TokenValidationOutcome.StaleIgnored;
+			}
+
 			if (validationResponse.Scopes == null)
 			{
 				if (resetDataOnFailure)
@@ -1229,14 +1317,12 @@ namespace CatCore.Services.Twitch
 					_loggedInUser = null;
 					CancelForcedRefresh();
 					Status = AuthenticationStatus.Unauthorized;
-				}
-				else
-				{
-					_logger.Warning("Twitch token validation returned no scope information; treating it as a temporary invalid response");
-					ScheduleForcedRefresh();
+					return TokenValidationOutcome.TransientFailure;
 				}
 
-				return null;
+				_logger.Warning("Twitch token validation returned no scope information; treating it as a temporary invalid response");
+				ScheduleForcedRefresh();
+				return TokenValidationOutcome.TransientFailure;
 			}
 
 			var missingScopes = _twitchAuthorizationScope.Where(requiredScope => !validationResponse.Scopes.Contains(requiredScope)).ToArray();
@@ -1253,17 +1339,10 @@ namespace CatCore.Services.Twitch
 				_logger.Warning("Twitch token is missing required authorization scopes. Missing={MissingScopes}; Current={CurrentScopes}",
 					string.Join(",", missingScopes),
 					string.Join(",", validationResponse.Scopes));
-				return null;
+				return TokenValidationOutcome.Rejected;
 			}
 
 			_scopeMismatchDetected = false;
-
-			if (!string.Equals(Credentials.AccessToken, credentials.AccessToken, StringComparison.Ordinal))
-			{
-				_logger.Verbose("Ignoring a stale token validation result because the current credentials changed while validating");
-				return _loggedInUser;
-			}
-
 			_loggedInUser = validationResponse;
 
 			if (!UpdateCredentials(credentials.ValidUntil!.Value > validationResponse.ExpiresIn
@@ -1272,14 +1351,19 @@ namespace CatCore.Services.Twitch
 			{
 				_logger.Error("Could not persist the validated Twitch credentials. The credentials only exist in memory and will be lost on restart");
 				_loggedInUser = null;
-				return null;
+				return TokenValidationOutcome.PersistenceFailed;
 			}
 
 			ScheduleForcedRefresh();
 
 			Status = AuthenticationStatus.Authenticated;
 
-			return _loggedInUser;
+			return TokenValidationOutcome.Valid;
+		}
+
+		private bool IsStaleCredentials(TwitchCredentials credentials)
+		{
+			return !string.Equals(Credentials.AccessToken, credentials.AccessToken, StringComparison.Ordinal);
 		}
 
 		public async Task<bool> RefreshTokens(bool force = false)
@@ -1313,7 +1397,7 @@ namespace CatCore.Services.Twitch
 					return true;
 				}
 
-				if (localOutcome == BackendCallOutcome.ValidationRejected)
+				if (localOutcome == BackendCallOutcome.ValidationRejected || localOutcome == BackendCallOutcome.PersistenceFailed)
 				{
 					return false;
 				}
@@ -1338,7 +1422,7 @@ namespace CatCore.Services.Twitch
 					return false;
 				}
 
-				if (fallbackOutcome == BackendCallOutcome.ValidationRejected)
+				if (fallbackOutcome == BackendCallOutcome.ValidationRejected || fallbackOutcome == BackendCallOutcome.PersistenceFailed)
 				{
 					return false;
 				}
@@ -1353,7 +1437,7 @@ namespace CatCore.Services.Twitch
 				return true;
 			}
 
-			if (backendOutcome == BackendCallOutcome.ValidationRejected)
+			if (backendOutcome == BackendCallOutcome.ValidationRejected || backendOutcome == BackendCallOutcome.PersistenceFailed)
 			{
 				return false;
 			}
@@ -1371,7 +1455,7 @@ namespace CatCore.Services.Twitch
 				return true;
 			}
 
-			if (localFallbackOutcome == BackendCallOutcome.ValidationRejected)
+			if (localFallbackOutcome == BackendCallOutcome.ValidationRejected || localFallbackOutcome == BackendCallOutcome.PersistenceFailed)
 			{
 				return false;
 			}
@@ -1465,10 +1549,15 @@ namespace CatCore.Services.Twitch
 				// caller does not report a successful refresh.
 				try
 				{
-					var validationResult = await ValidateAccessTokenCore(refreshedCredentials, resetDataOnFailure: false).ConfigureAwait(false);
-					if (validationResult == null && Status == AuthenticationStatus.Unauthorized)
+					var validationOutcome = await ValidateAccessTokenCore(refreshedCredentials, resetDataOnFailure: false, isPostRefreshValidation: true).ConfigureAwait(false);
+					if (validationOutcome == TokenValidationOutcome.Rejected)
 					{
 						return BackendCallOutcome.ValidationRejected;
+					}
+
+					if (validationOutcome == TokenValidationOutcome.PersistenceFailed)
+					{
+						return BackendCallOutcome.PersistenceFailed;
 					}
 				}
 				catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException || ex is JsonException || ex is NotSupportedException)
@@ -1563,10 +1652,15 @@ namespace CatCore.Services.Twitch
 
 				try
 				{
-					var validationResult = await ValidateAccessTokenCore(refreshedCredentials, resetDataOnFailure: false).ConfigureAwait(false);
-					if (validationResult == null && Status == AuthenticationStatus.Unauthorized)
+					var validationOutcome = await ValidateAccessTokenCore(refreshedCredentials, resetDataOnFailure: false, isPostRefreshValidation: true).ConfigureAwait(false);
+					if (validationOutcome == TokenValidationOutcome.Rejected)
 					{
 						return BackendCallOutcome.ValidationRejected;
+					}
+
+					if (validationOutcome == TokenValidationOutcome.PersistenceFailed)
+					{
+						return BackendCallOutcome.PersistenceFailed;
 					}
 				}
 				catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException || ex is JsonException || ex is NotSupportedException)
@@ -1682,8 +1776,18 @@ namespace CatCore.Services.Twitch
 			Success,
 			Rejected,
 			ValidationRejected,
+			PersistenceFailed,
 			Unavailable,
 			Unknown
+		}
+
+		private enum TokenValidationOutcome
+		{
+			Valid,
+			TransientFailure,
+			Rejected,
+			PersistenceFailed,
+			StaleIgnored
 		}
 
 		private enum DeviceCodePollOutcome

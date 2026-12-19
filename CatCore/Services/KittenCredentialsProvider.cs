@@ -96,10 +96,7 @@ namespace CatCore.Services
 		{
 			_logger.Information("Storing credentials for service {ServiceType}", ServiceType);
 
-			if (!Directory.Exists(_pathProvider.DataPath))
-			{
-				Directory.CreateDirectory(_pathProvider.DataPath);
-			}
+			EnsureDataDirectory();
 
 			WriteToDiskNoSafeGuards(Credentials);
 			_hasPendingPersistence = false;
@@ -162,10 +159,7 @@ namespace CatCore.Services
 
 				_logger.Information("Loading credentials for service {ServiceType}", ServiceType);
 
-				if (!Directory.Exists(_pathProvider.DataPath))
-				{
-					Directory.CreateDirectory(_pathProvider.DataPath);
-				}
+				EnsureDataDirectory();
 
 				if (!File.Exists(_credentialsFilePath))
 				{
@@ -357,6 +351,30 @@ namespace CatCore.Services
 				TryDeleteFileBestEffort(temporaryFilePath);
 				throw;
 			}
+		}
+
+		private void EnsureDataDirectory()
+		{
+			if (!Directory.Exists(_pathProvider.DataPath))
+			{
+				Directory.CreateDirectory(_pathProvider.DataPath);
+			}
+
+			// Restrict the data directory before any temporary file is created inside it, so the window
+			// between creating a temp file and chmodding that file to 0600 is not exposed to other local users.
+			RestrictDirectoryPermissionsBestEffort(_pathProvider.DataPath);
+		}
+
+		private void RestrictDirectoryPermissionsBestEffort(string directoryPath)
+		{
+			if (CredentialsFilePermissions.TryRestrictDirectoryToOwner(directoryPath, out var errorMessage))
+			{
+				return;
+			}
+
+			_logger.Warning(
+				"Failed to restrict the credentials data directory for service {ServiceType} at {DataPath} to the current user: {Error}",
+				ServiceType, directoryPath, errorMessage);
 		}
 
 		private void RestrictFilePermissionsBestEffort(string filePath)

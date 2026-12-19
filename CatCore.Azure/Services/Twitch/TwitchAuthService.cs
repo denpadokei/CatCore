@@ -80,6 +80,12 @@ namespace CatCore.Azure.Services.Twitch
 				// Report a retryable failure instead of letting the request fault with an unhandled exception.
 				return TwitchTokenResponse.Failure(HttpStatusCode.GatewayTimeout, "Twitch token request timed out");
 			}
+			catch (HttpRequestException)
+			{
+				// DNS, TLS or socket failures talking to Twitch. Report a retryable gateway error instead of
+				// letting the function fault with an unstructured 500; never include request details here.
+				return TwitchTokenResponse.Failure(HttpStatusCode.BadGateway, "Twitch token request failed");
+			}
 		}
 
 		private static string? ExtractErrorMessage(string responseBody)

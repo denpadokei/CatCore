@@ -51,8 +51,10 @@ the library or sent to a server:
 > permissions of the data folder and your user account. Locally obtained refresh tokens can be renewed
 > without a client secret, so keep the data folder private and do not share it.
 
-The local portal's login and logout endpoints only accept `POST` requests and require the portal's
-per-startup CSRF token (the embedded portal page sends it back in the `X-CSRF-Token` header).
+The local portal's login and logout endpoints only accept `POST` requests, and the settings update
+endpoints (`POST /api/twitch/state` and `POST /api/global/state`) require the portal's per-startup
+CSRF token in the `X-CSRF-Token` header just like login/logout (the embedded portal page sends it
+back automatically). Reading state (`GET`) stays open.
 
 Tokens that were obtained through the sign-in service before the fallback stay valid. When the service is
 unreachable, CatCore also tries to refresh those locally; if Twitch rejects that (because they belong to

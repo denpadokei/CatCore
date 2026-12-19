@@ -1153,6 +1153,180 @@ namespace CatCoreTests
 			storedCredentials.RefreshToken.Should().Be("new-refresh");
 		}
 
+		[Fact]
+		public async Task TransientPostRefreshValidationStillSucceedsWhenStatusWasUnauthorized()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.AuthBackend);
+
+			var backendRefreshCount = 0;
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					backendRefreshCount++;
+					if (backendRefreshCount == 1)
+					{
+						return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+					}
+
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return JsonResponse("{\"status\":503,\"message\":\"service unavailable\"}", HttpStatusCode.ServiceUnavailable);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var firstRefresh = await authService.RefreshTokens(force: true);
+			firstRefresh.Should().BeFalse();
+			authService.Status.Should().Be(AuthenticationStatus.Unauthorized);
+
+			var secondRefresh = await authService.RefreshTokens(force: true);
+
+			secondRefresh.Should().BeTrue();
+			authService.AccessToken.Should().Be("new-access");
+			backendRefreshCount.Should().Be(2);
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.AccessToken.Should().Be("new-access");
+			storedCredentials.RefreshToken.Should().Be("new-refresh");
+		}
+
+		[Fact]
+		public async Task OrdinaryValidation401RefreshesInsteadOfPermanentlyRejectingTheTokenPair()
+		{
+			SeedCredentials("expired-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.AuthBackend);
+
+			var validateCalls = 0;
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					validateCalls++;
+					return validateCalls == 1
+						? new HttpResponseMessage(HttpStatusCode.Unauthorized)
+						: JsonResponse(ValidationJson());
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var loggedInUser = await authService.FetchLoggedInUserInfoWithRefresh();
+
+			loggedInUser.Should().NotBeNull();
+			loggedInUser!.Value.LoginName.Should().Be("tester");
+			authService.Status.Should().Be(AuthenticationStatus.Authenticated);
+			authService.AccessToken.Should().Be("new-access");
+			authService.TokenIsValid.Should().BeTrue();
+			validateCalls.Should().Be(2);
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.AccessToken.Should().Be("new-access");
+			storedCredentials.RefreshToken.Should().Be("new-refresh");
+		}
+
+		[Fact]
+		public async Task OrdinaryValidation401DoesNotPermanentlyRejectWhenRefreshFailsTransiently()
+		{
+			SeedCredentials("expired-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.AuthBackend);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var loggedInUser = await authService.FetchLoggedInUserInfoWithRefresh();
+
+			loggedInUser.Should().BeNull();
+			authService.Status.Should().NotBe(AuthenticationStatus.Unauthorized);
+			authService.HasTokens.Should().BeTrue();
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.RefreshToken.Should().Be("old-refresh");
+		}
+
+		[Fact]
+		public async Task ExpiredPendingDeviceAuthorizationExposesAnErrorOnTheSameStateRead()
+		{
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					throw new HttpRequestException("The CatCore auth back-end is down");
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/device", StringComparison.Ordinal))
+				{
+					return JsonResponse(DeviceAuthorizationJson(expiresIn: 2, interval: 10));
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			try
+			{
+				var loginUrl = await authService.GetLoginUrl("https://localhost/callback");
+				loginUrl.Should().Be(DEVICE_VERIFICATION_URI);
+
+				await Task.Delay(2300);
+				var snapshot = await authService.FetchStateSnapshot();
+
+				snapshot.PendingDeviceAuthorization.Should().BeNull();
+				snapshot.LocalAuthorizationError.Should().NotBeNullOrWhiteSpace();
+			}
+			finally
+			{
+				await authService.RevokeTokens();
+			}
+		}
+
+		[Fact]
+		public async Task AuthorizationErrorCallbackRequiresMatchingPendingState()
+		{
+			var handler = new StubHttpMessageHandler((request, _) => new HttpResponseMessage(HttpStatusCode.OK));
+			var authService = CreateAuthService(handler);
+
+			var authorizationUrl = authService.AuthorizationUrl("https://localhost/callback");
+			var state = ExtractState(authorizationUrl);
+
+			authService.ReportAuthorizationErrorForPendingState(state + "0", "spoofed").Should().BeFalse();
+			authService.ReportAuthorizationErrorForPendingState(null, "spoofed").Should().BeFalse();
+			authService.LocalAuthorizationError.Should().BeNull();
+
+			authService.ReportAuthorizationErrorForPendingState(state, "Twitch did not authorize the login: access_denied").Should().BeTrue();
+			authService.LocalAuthorizationError.Should().Contain("access_denied");
+
+			authService.ReportAuthorizationErrorForPendingState(state, "replayed").Should().BeFalse();
+			authService.LocalAuthorizationError.Should().Contain("access_denied").And.NotContain("replayed");
+		}
+
 		private static string ExtractState(string authorizationUrl)
 		{
 			var match = Regex.Match(authorizationUrl, "[?&]state=([0-9a-f]+)");
@@ -1192,15 +1366,15 @@ namespace CatCoreTests
 			return string.Equals(request.RequestUri?.Host, AUTH_BACKEND_HOST, StringComparison.Ordinal);
 		}
 
-		private static string DeviceAuthorizationJson(string verificationUri = DEVICE_VERIFICATION_URI)
+		private static string DeviceAuthorizationJson(string verificationUri = DEVICE_VERIFICATION_URI, int expiresIn = 900, int interval = 1)
 		{
 			return JsonSerializer.Serialize(new
 			{
 				device_code = "device-code-1",
 				user_code = "ABCD1234",
 				verification_uri = verificationUri,
-				expires_in = 900,
-				interval = 1
+				expires_in = expiresIn,
+				interval
 			});
 		}
 

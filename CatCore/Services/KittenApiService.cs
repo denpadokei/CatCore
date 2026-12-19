@@ -223,7 +223,7 @@ namespace CatCore.Services
 							authorizationError = authorizationError.Substring(0, 300);
 						}
 
-						_twitchAuthService.ReportAuthorizationError(authorizationError);
+						_twitchAuthService.ReportAuthorizationErrorForPendingState(state, authorizationError);
 					}
 
 					response.Redirect(postAuthorizationRedirectUri ?? request.Url.GetLeftPart(UriPartial.Authority));

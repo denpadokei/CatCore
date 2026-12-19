@@ -50,6 +50,14 @@ namespace CatCore.Azure.Services.Twitch
 				return HttpStatusCode.BadGateway;
 			}
 
+			if (TwitchStatus.HasValue && IsUnexpected4xxStatus(TwitchStatus.Value))
+			{
+				// Any other 4xx status from Twitch (for example 404, 409 or 422) is not a documented token
+				// rejection; preserve the user's credentials and report a retryable gateway error instead of
+				// mapping it to 401, which the client treats as a permanent token rejection.
+				return HttpStatusCode.BadGateway;
+			}
+
 			if (ErrorMessage != null)
 			{
 				if (ErrorMessage.IndexOf("invalid client", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -69,6 +77,16 @@ namespace CatCore.Azure.Services.Twitch
 
 			// Everything else is treated as a token rejection.
 			return HttpStatusCode.Unauthorized;
+		}
+
+		private static bool IsUnexpected4xxStatus(HttpStatusCode statusCode)
+		{
+			var status = (int)statusCode;
+			return status >= 400
+				&& status < 500
+				&& statusCode != HttpStatusCode.BadRequest
+				&& statusCode != HttpStatusCode.Unauthorized
+				&& statusCode != HttpStatusCode.Forbidden;
 		}
 	}
 }
