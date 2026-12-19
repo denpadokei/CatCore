@@ -1403,6 +1403,127 @@ namespace CatCoreTests
 			handler.Requests.Should().BeEmpty();
 		}
 
+		[Fact]
+		public async Task PendingCredentialPersistenceIsNotReportedAsLoggedInUntilRetrySucceeds()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddHours(1), TwitchTokenSources.LocalDeviceCode);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return JsonResponse(ValidationJson());
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, null);
+
+			try
+			{
+				var initialUser = await authService.FetchLoggedInUserInfoWithRefresh();
+				initialUser.Should().NotBeNull();
+				authService.FetchLoggedInUserInfo().Should().NotBeNull();
+
+				// Block persistence and rotate the tokens so the new pair only exists in memory
+				// while the cached logged-in user is still present.
+				Directory.Delete(_dataPath, recursive: true);
+				File.WriteAllText(_dataPath, "blocked");
+
+				var blockedRefresh = await authService.RefreshTokens(force: true);
+				blockedRefresh.Should().BeFalse();
+				authService.AccessToken.Should().Be("new-access");
+
+				// Services must not observe a logged-in session while persistence is pending.
+				authService.FetchLoggedInUserInfo().Should().BeNull();
+				var blockedLookup = await authService.FetchLoggedInUserInfoWithRefresh();
+				blockedLookup.Should().BeNull();
+				authService.FetchLoggedInUserInfo().Should().BeNull();
+
+				// Once persistence succeeds on retry, the pending credentials are stored and the
+				// validated user becomes visible again.
+				File.Delete(_dataPath);
+				Directory.CreateDirectory(_dataPath);
+
+				var recoveredUser = await authService.FetchLoggedInUserInfoWithRefresh();
+				recoveredUser.Should().NotBeNull();
+				recoveredUser!.Value.LoginName.Should().Be("tester");
+				authService.FetchLoggedInUserInfo().Should().NotBeNull();
+
+				var storedCredentials = LoadStoredCredentials();
+				storedCredentials.AccessToken.Should().Be("new-access");
+				storedCredentials.RefreshToken.Should().Be("new-refresh");
+			}
+			finally
+			{
+				if (File.Exists(_dataPath))
+				{
+					File.Delete(_dataPath);
+				}
+			}
+		}
+
+		[Fact]
+		public async Task LoginCompletionWithPersistenceFailureDoesNotReportLoggedInUntilRetrySucceeds()
+		{
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					return JsonResponse(TokenJson("backend-access", "backend-refresh"));
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return JsonResponse(ValidationJson());
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			try
+			{
+				var authorizationUrl = authService.AuthorizationUrl("https://localhost/callback");
+				var state = ExtractState(authorizationUrl);
+
+				Directory.Delete(_dataPath, recursive: true);
+				File.WriteAllText(_dataPath, "blocked");
+
+				var redirectUri = await authService.GetTokensByAuthorizationCode("code-1", "https://localhost/callback", state);
+				redirectUri.Should().BeNull();
+
+				authService.AccessToken.Should().Be("backend-access");
+				authService.FetchLoggedInUserInfo().Should().BeNull();
+				authService.Status.Should().NotBe(AuthenticationStatus.Authenticated);
+
+				File.Delete(_dataPath);
+				Directory.CreateDirectory(_dataPath);
+
+				var recoveredUser = await authService.FetchLoggedInUserInfoWithRefresh();
+				recoveredUser.Should().NotBeNull();
+				recoveredUser!.Value.LoginName.Should().Be("tester");
+				authService.Status.Should().Be(AuthenticationStatus.Authenticated);
+				authService.FetchLoggedInUserInfo().Should().NotBeNull();
+
+				var storedCredentials = LoadStoredCredentials();
+				storedCredentials.AccessToken.Should().Be("backend-access");
+				storedCredentials.RefreshToken.Should().Be("backend-refresh");
+			}
+			finally
+			{
+				if (File.Exists(_dataPath))
+				{
+					File.Delete(_dataPath);
+				}
+			}
+		}
+
 		private static string ExtractState(string authorizationUrl)
 		{
 			var match = Regex.Match(authorizationUrl, "[?&]state=([0-9a-f]+)");

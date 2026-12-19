@@ -334,7 +334,7 @@ namespace CatCore.Services.Twitch
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public ValidationResponse? FetchLoggedInUserInfo()
 		{
-			return _loggedInUser;
+			return HasPendingPersistence ? null : _loggedInUser;
 		}
 
 		private async Task RunValidationLoop(CancellationToken cancellationToken)
@@ -484,7 +484,7 @@ namespace CatCore.Services.Twitch
 			{
 				// Do not validate or refresh the old token pair while a device login is pending:
 				// the portal polls the state endpoint every few seconds.
-				loggedInUserInfo = _loggedInUser;
+				loggedInUserInfo = FetchLoggedInUserInfo();
 			}
 			else
 			{
@@ -505,7 +505,7 @@ namespace CatCore.Services.Twitch
 					return null;
 				}
 
-				if (TokenIsValid && _loggedInUser != null)
+				if (TokenIsValid && _loggedInUser != null && !HasPendingPersistence)
 				{
 					return _loggedInUser;
 				}
@@ -534,7 +534,7 @@ namespace CatCore.Services.Twitch
 							}
 						}
 
-						return _loggedInUser;
+						return FetchLoggedInUserInfo();
 					}
 
 					_logger.Information("Refreshing tokens");
@@ -551,7 +551,7 @@ namespace CatCore.Services.Twitch
 						return null;
 					}
 
-					return _loggedInUser;
+					return FetchLoggedInUserInfo();
 				}
 				catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException || ex is JsonException || ex is NotSupportedException)
 				{
@@ -751,16 +751,7 @@ namespace CatCore.Services.Twitch
 					_logger.Error("Could not persist the Twitch credentials obtained from the authorization code. This session will be lost on restart");
 				}
 
-				try
-				{
-					await ValidateAccessToken(newCredentials, resetDataOnFailure: false).ConfigureAwait(false);
-				}
-				catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException || ex is JsonException || ex is NotSupportedException)
-				{
-					// The exchange itself succeeded, so do not start a second authorization flow
-					// just because validating the freshly issued token failed temporarily.
-					_logger.Warning(ex, "The Twitch tokens were obtained, but validating them failed temporarily. The validation loop will retry");
-				}
+				await ValidateCompletedLoginCredentials(newCredentials, "The Twitch tokens were obtained, but validating them failed temporarily. The validation loop will retry").ConfigureAwait(false);
 
 				return BackendCallOutcome.Success;
 			}
@@ -1033,14 +1024,7 @@ namespace CatCore.Services.Twitch
 
 								_logger.Information("The local Twitch device code authorization completed successfully");
 
-								try
-								{
-									await ValidateAccessToken(newCredentials, resetDataOnFailure: false).ConfigureAwait(false);
-								}
-								catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException || ex is JsonException || ex is NotSupportedException)
-								{
-									_logger.Warning(ex, "The local Twitch tokens were obtained, but validating them failed temporarily. The validation loop will retry");
-								}
+								await ValidateCompletedLoginCredentials(newCredentials, "The local Twitch tokens were obtained, but validating them failed temporarily. The validation loop will retry").ConfigureAwait(false);
 							}
 
 							return;
@@ -1371,6 +1355,40 @@ namespace CatCore.Services.Twitch
 			Status = AuthenticationStatus.Authenticated;
 
 			return TokenValidationOutcome.Valid;
+		}
+
+		private async Task ValidateCompletedLoginCredentials(TwitchCredentials newCredentials, string transientFailureLogMessage)
+		{
+			try
+			{
+				var validationOutcome = await ValidateAccessTokenWithOutcome(newCredentials, resetDataOnFailure: false, isPostRefreshValidation: true).ConfigureAwait(false);
+				switch (validationOutcome)
+				{
+					case TokenValidationOutcome.PersistenceFailed:
+						// The freshly issued tokens only exist in memory. Do not report a logged-in
+						// session until the pending persistence has been retried successfully.
+						_logger.Error("The Twitch login completed, but the credentials could not be persisted; the login will be retried until the credentials are stored");
+						_loggedInUser = null;
+						if (Status != AuthenticationStatus.Unauthorized)
+						{
+							ScheduleForcedRefresh(FAILED_REFRESH_RETRY_DELAY);
+						}
+						break;
+					case TokenValidationOutcome.TransientFailure:
+						_logger.Warning(transientFailureLogMessage);
+						break;
+					case TokenValidationOutcome.Valid:
+					case TokenValidationOutcome.Rejected:
+					case TokenValidationOutcome.StaleIgnored:
+						break;
+				}
+			}
+			catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException || ex is JsonException || ex is NotSupportedException)
+			{
+				// The login itself succeeded, so do not start a second authorization flow
+				// just because validating the freshly issued token failed temporarily.
+				_logger.Warning(ex, transientFailureLogMessage);
+			}
 		}
 
 		private bool IsStaleCredentials(TwitchCredentials credentials)
