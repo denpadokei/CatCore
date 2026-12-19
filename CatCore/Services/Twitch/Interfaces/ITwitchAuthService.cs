@@ -29,12 +29,33 @@ namespace CatCore.Services.Twitch.Interfaces
 		void Initialize();
 		ValidationResponse? FetchLoggedInUserInfo();
 		Task<ValidationResponse?> FetchLoggedInUserInfoWithRefresh();
+		Task<TwitchAuthStateSnapshot> FetchStateSnapshot();
 
 		string AuthorizationUrl(string redirectUrl);
-		Task<string> GetLoginUrl(string redirectUrl);
+		Task<string?> GetLoginUrl(string redirectUrl);
+		void ReportAuthorizationError(string? message);
 		Task<string?> GetTokensByAuthorizationCode(string authorizationCode, string redirectUrl, string? state);
 		Task<ValidationResponse?> ValidateAccessToken(TwitchCredentials credentials, bool resetDataOnFailure = true);
 		Task<bool> RefreshTokens(bool force = false);
 		Task<bool> RevokeTokens();
+	}
+
+	/// <summary>
+	/// Consistent snapshot of the Twitch authorization state exposed by the local portal.
+	/// </summary>
+	internal readonly struct TwitchAuthStateSnapshot
+	{
+		public bool TokenIsValid { get; }
+		public ValidationResponse? LoggedInUser { get; }
+		public TwitchDeviceAuthorizationInfo? PendingDeviceAuthorization { get; }
+		public string? LocalAuthorizationError { get; }
+
+		public TwitchAuthStateSnapshot(bool tokenIsValid, ValidationResponse? loggedInUser, TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization, string? localAuthorizationError)
+		{
+			TokenIsValid = tokenIsValid;
+			LoggedInUser = loggedInUser;
+			PendingDeviceAuthorization = pendingDeviceAuthorization;
+			LocalAuthorizationError = localAuthorizationError;
+		}
 	}
 }

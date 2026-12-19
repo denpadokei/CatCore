@@ -11,11 +11,14 @@ namespace CatCore.Azure.Services.Twitch
 {
 	internal class TwitchAuthService
 	{
+		private static readonly TimeSpan TokenRequestTimeout = TimeSpan.FromSeconds(15);
+
 		private readonly HttpClient _authClient;
 
 		public TwitchAuthService(IHttpClientFactory httpClientFactory)
 		{
 			_authClient = httpClientFactory.CreateClient();
+			_authClient.Timeout = TokenRequestTimeout;
 			_authClient.DefaultRequestVersion = HttpVersion.Version20;
 			_authClient.BaseAddress = new Uri("https://id.twitch.tv/oauth2/", UriKind.Absolute);
 			_authClient.DefaultRequestHeaders.UserAgent.TryParseAdd($"{nameof(CatCore)}/1.0.0");
@@ -56,18 +59,27 @@ namespace CatCore.Azure.Services.Twitch
 		private async Task<TwitchTokenResponse> PostFormExpectTokenResponse(Dictionary<string, string> parameters)
 		{
 			using var content = new FormUrlEncodedContent(parameters);
-			using var responseMessage = await _authClient
-				.PostAsync("token", content)
-				.ConfigureAwait(false);
-
-			var responseBody = await responseMessage.Content.ReadAsStringAsync().ConfigureAwait(false);
-			if (!responseMessage.IsSuccessStatusCode)
+			try
 			{
-				return TwitchTokenResponse.Failure(responseMessage.StatusCode, ExtractErrorMessage(responseBody));
-			}
+				using var responseMessage = await _authClient
+					.PostAsync("token", content)
+					.ConfigureAwait(false);
 
-			var memoryStream = new MemoryStream(Encoding.UTF8.GetBytes(responseBody));
-			return TwitchTokenResponse.Success(memoryStream);
+				var responseBody = await responseMessage.Content.ReadAsStringAsync().ConfigureAwait(false);
+				if (!responseMessage.IsSuccessStatusCode)
+				{
+					return TwitchTokenResponse.Failure(responseMessage.StatusCode, ExtractErrorMessage(responseBody));
+				}
+
+				var memoryStream = new MemoryStream(Encoding.UTF8.GetBytes(responseBody));
+				return TwitchTokenResponse.Success(memoryStream);
+			}
+			catch (OperationCanceledException)
+			{
+				// HttpClient.Timeout elapsed (TaskCanceledException derives from OperationCanceledException).
+				// Report a retryable failure instead of letting the request fault with an unhandled exception.
+				return TwitchTokenResponse.Failure(HttpStatusCode.GatewayTimeout, "Twitch token request timed out");
+			}
 		}
 
 		private static string? ExtractErrorMessage(string responseBody)
@@ -80,14 +92,18 @@ namespace CatCore.Azure.Services.Twitch
 			try
 			{
 				using var document = JsonDocument.Parse(responseBody);
-				if (document.RootElement.TryGetProperty("message", out var message))
+				var root = document.RootElement;
+				if (root.ValueKind == JsonValueKind.Object)
 				{
-					return message.GetString();
-				}
+					if (root.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String)
+					{
+						return message.GetString();
+					}
 
-				if (document.RootElement.TryGetProperty("error", out var error))
-				{
-					return error.GetString();
+					if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String)
+					{
+						return error.GetString();
+					}
 				}
 			}
 			catch (JsonException)

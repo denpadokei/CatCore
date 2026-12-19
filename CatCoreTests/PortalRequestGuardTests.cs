@@ -97,9 +97,42 @@ namespace CatCoreTests
 		public void NonStateChangingEndpointsAreNotAffectedByTheGuard()
 		{
 			PortalRequestGuard.EvaluateStateChangingRequest("state", "GET", Token, null, null, null, PortalAuthority, PortalAuthority).Should().BeNull();
-			PortalRequestGuard.EvaluateStateChangingRequest("state", "POST", Token, null, null, null, PortalAuthority, PortalAuthority).Should().BeNull();
 			PortalRequestGuard.EvaluateStateChangingRequest("channels", "GET", Token, null, null, null, PortalAuthority, PortalAuthority).Should().BeNull();
 			PortalRequestGuard.EvaluateStateChangingRequest(null, "GET", Token, null, null, null, PortalAuthority, PortalAuthority).Should().BeNull();
+		}
+
+		[Fact]
+		public void ReadingSettingsStateStaysOpen()
+		{
+			PortalRequestGuard.EvaluateStateChangingRequest("state", "GET", Token, null, "http://evil.example", null, PortalAuthority, PortalAuthority).Should().BeNull();
+			PortalRequestGuard.EvaluateStateChangingRequest("state", "GET", Token, null, null, null, PortalAuthority, PortalAuthority).Should().BeNull();
+		}
+
+		[Fact]
+		public void SettingsStatePostIsAcceptedWithAValidCsrfTokenFromTheLocalPortal()
+		{
+			PortalRequestGuard.EvaluateStateChangingRequest("state", "POST", Token, Token, PortalAuthority, null, PortalAuthority, PortalAuthority).Should().BeNull();
+			PortalRequestGuard.EvaluateStateChangingRequest("state", "POST", Token, Token, null, null, PortalAuthority, PortalAuthority).Should().BeNull();
+		}
+
+		[Fact]
+		public void SettingsStatePostWithoutAValidCsrfTokenOrFromAForeignOriginIsRejected()
+		{
+			PortalRequestGuard.EvaluateStateChangingRequest("state", "POST", Token, null, null, null, PortalAuthority, PortalAuthority).Should().Be(403);
+			PortalRequestGuard.EvaluateStateChangingRequest("state", "POST", Token, "", null, null, PortalAuthority, PortalAuthority).Should().Be(403);
+			PortalRequestGuard.EvaluateStateChangingRequest("state", "POST", Token, MutateChar(Token, 0), null, null, PortalAuthority, PortalAuthority).Should().Be(403);
+			PortalRequestGuard.EvaluateStateChangingRequest("state", "POST", Token, Token, "http://evil.example", null, PortalAuthority, PortalAuthority).Should().Be(403);
+			PortalRequestGuard.EvaluateStateChangingRequest("state", "POST", Token, Token, null, "http://evil.example/", PortalAuthority, PortalAuthority).Should().Be(403);
+		}
+
+		[Fact]
+		public void ConstantTimeEqualsAcceptsOnlyTheExactString()
+		{
+			PortalRequestGuard.ConstantTimeEquals(Token, Token).Should().BeTrue();
+			PortalRequestGuard.ConstantTimeEquals(Token, Token.ToUpperInvariant()).Should().BeFalse();
+			PortalRequestGuard.ConstantTimeEquals(Token, Token.Substring(1)).Should().BeFalse();
+			PortalRequestGuard.ConstantTimeEquals(null, Token).Should().BeFalse();
+			PortalRequestGuard.ConstantTimeEquals(Token, null).Should().BeFalse();
 		}
 
 		[Fact]

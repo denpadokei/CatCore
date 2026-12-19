@@ -17,13 +17,13 @@ namespace CatCore.Services.Credentials
 		/// Byte marker that identifies a CatCore credentials container. A stored file without this marker is
 		/// treated as a legacy plaintext JSON file.
 		/// </summary>
-		internal static readonly byte[] Magic = Encoding.ASCII.GetBytes("CCRED");
+		internal static readonly byte[] Magic = CredentialsContainer.Magic;
 
 		/// <summary>
 		/// The container layout version introduced together with DPAPI-based protection. Bumping this allows a
 		/// future container layout to be told apart from this one.
 		/// </summary>
-		internal const byte ContainerVersion = 1;
+		internal const byte ContainerVersion = CredentialsContainer.CurrentVersion;
 
 		/// <summary>
 		/// Fixed purpose label mixed into the DPAPI entropy. This is not a secret; it only prevents other
@@ -31,7 +31,7 @@ namespace CatCore.Services.Credentials
 		/// </summary>
 		private static readonly byte[] Entropy = Encoding.ASCII.GetBytes("CatCore.Credentials.v1");
 
-		private static readonly int HeaderLength = Magic.Length + 1;
+		private const int HeaderLength = CredentialsContainer.HeaderLength;
 
 		/// <inheritdoc />
 		public bool EncryptsAtRest => true;
@@ -64,14 +64,10 @@ namespace CatCore.Services.Credentials
 		public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext)
 		{
 			plaintext = null;
-			if (protectedBytes.Length < HeaderLength || !BytesStartWith(protectedBytes, Magic))
+			var identification = CredentialsContainer.Identify(protectedBytes);
+			if (identification != CredentialsUnprotectStatus.Success)
 			{
-				return CredentialsUnprotectStatus.NotCredentialsContainer;
-			}
-
-			if (protectedBytes[Magic.Length] != ContainerVersion)
-			{
-				return CredentialsUnprotectStatus.UnknownContainerVersion;
+				return identification;
 			}
 
 			try
@@ -88,19 +84,6 @@ namespace CatCore.Services.Credentials
 				// or its payload is corrupted. Either way it cannot be unprotected here.
 				return CredentialsUnprotectStatus.ForeignOrCorruptContainer;
 			}
-		}
-
-		private static bool BytesStartWith(byte[] bytes, byte[] prefix)
-		{
-			for (var i = 0; i < prefix.Length; i++)
-			{
-				if (bytes[i] != prefix[i])
-				{
-					return false;
-				}
-			}
-
-			return true;
 		}
 	}
 }

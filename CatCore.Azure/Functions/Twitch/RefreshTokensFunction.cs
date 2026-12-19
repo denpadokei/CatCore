@@ -20,7 +20,13 @@ namespace CatCore.Azure.Functions.Twitch
 			var logger = executionContext.GetLogger(nameof(RefreshTokensFunction));
 
 			var queryParametersCollection = HttpUtility.ParseQueryString(req.Url.Query);
-			var formParametersCollection = await req.ReadFormCollectionAsync().ConfigureAwait(false);
+			var formResult = await req.ReadFormCollectionWithStatusAsync().ConfigureAwait(false);
+			if (formResult.Status == FormBodyReadStatus.TooLarge)
+			{
+				logger.LogWarning("API Call form body exceeded the maximum allowed size and was ignored");
+			}
+
+			var formParametersCollection = formResult.Values;
 			var refreshToken = formParametersCollection["refresh_token"] ?? queryParametersCollection["refresh_token"];
 			if (string.IsNullOrWhiteSpace(refreshToken))
 			{
@@ -36,6 +42,8 @@ namespace CatCore.Azure.Functions.Twitch
 			if (authorizationResponseStream != null)
 			{
 				response = req.CreateResponse(HttpStatusCode.OK);
+				// Token bodies are JSON; without an explicit content type HttpClient.ReadFromJsonAsync rejects them.
+				response.Headers.Add("Content-Type", "application/json");
 				await authorizationResponseStream.CopyToAsync(response.Body).ConfigureAwait(false);
 			}
 			else

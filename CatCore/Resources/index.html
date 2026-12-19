@@ -531,6 +531,11 @@
 		var currentSearch = (window.location && window.location.search) || "";
 		if (currentSearch.indexOf("twitchLogoutError=revoke_failed") !== -1) {
 			M.toast({html: "Logged out locally, but Twitch could not revoke the token. Please try again.", displayLength: 8000});
+			if (window.history && window.history.replaceState && window.URL && window.URLSearchParams) {
+				const cleanUrl = new URL(window.location.href);
+				cleanUrl.searchParams.delete("twitchLogoutError");
+				window.history.replaceState(null, document.title, cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+			}
 		}
 
 		await Promise.all([LoadTwitchState(), LoadGlobalState()]);
@@ -567,9 +572,7 @@
 			const response = await fetch("/api/twitch/state");
 			const body = await response.json();
 
-			if (body["LocalAuthorizationError"]) {
-				M.toast({html: "The Twitch login did not complete: " + EscapeHtml(body["LocalAuthorizationError"]), displayLength: 8000});
-			}
+			ShowLocalAuthorizationError(body["LocalAuthorizationError"]);
 
 			ApplyTwitchState(body, true);
 
@@ -644,9 +647,24 @@
 	const localAuthorizationMaxPollFailures = 5;
 	let localAuthorizationPollTimer = null;
 	let localAuthorizationPollFailures = 0;
+	let lastDisplayedLocalAuthorizationError = null;
 
 	function IsEmptyString(value) {
 		return value === null || value === undefined || String(value).trim().length === 0;
+	}
+
+	function ShowLocalAuthorizationError(error) {
+		if (IsEmptyString(error)) {
+			lastDisplayedLocalAuthorizationError = null;
+			return;
+		}
+
+		if (error === lastDisplayedLocalAuthorizationError) {
+			return;
+		}
+
+		lastDisplayedLocalAuthorizationError = error;
+		M.toast({html: "The Twitch login did not complete: " + EscapeHtml(error), displayLength: 8000});
 	}
 
 	function IsLocalAuthorizationPending(body) {
@@ -727,13 +745,9 @@
 				throw new Error("Logout failed with status " + response.status);
 			}
 
-			// fetch follows the 302 transparently, so the error flag is only visible in the
-			// final response URL; a subsequent reload would lose it.
-			if (response.url && response.url.indexOf("twitchLogoutError=revoke_failed") !== -1) {
-				M.toast({html: "Logged out locally, but Twitch could not revoke the token. Please try again.", displayLength: 8000});
-			}
-
-			window.location.reload();
+			// Navigate to the response URL so the portal's OnLoad shows the
+			// twitchLogoutError=revoke_failed warning (a reload here would discard the toast).
+			window.location.href = response.url || "/";
 		} catch (ex) {
 			M.toast({html: "Could not log out of Twitch. Please try again."});
 			console.error(ex);
@@ -792,6 +806,7 @@
 
 			localAuthorizationPollFailures = 0;
 
+			ShowLocalAuthorizationError(body["LocalAuthorizationError"]);
 			ApplyTwitchState(body, false);
 			ApplyLocalAuthorizationState(body);
 
@@ -877,8 +892,9 @@
 
 	async function SaveTwitchState() {
 		try {
-			await fetch('/api/twitch/state', {
+			const response = await fetch('/api/twitch/state', {
 				method: 'POST',
+				headers: {'X-CSRF-Token': GetCsrfToken()},
 				body: JSON.stringify({
 					SelfEnabled: LookupCurrentValue("SelfEnabled"),
 					AdditionalChannelsData: twitchChannelData
@@ -891,6 +907,10 @@
 				})
 			})
 
+			if (!response.ok) {
+				throw new Error("Saving the Twitch settings failed with status " + response.status);
+			}
+
 			M.toast({html: "Twitch settings have been saved successfully."})
 		} catch (ex) {
 			M.toast({html: "Something went wrong while trying to save the Twitch settings. Make sure Beat Saber is still running."});
@@ -900,14 +920,19 @@
 
 	async function SaveGlobalState() {
 		try {
-			await fetch('/api/global/state', {
+			const response = await fetch('/api/global/state', {
 				method: 'POST',
+				headers: {'X-CSRF-Token': GetCsrfToken()},
 				body: JSON.stringify({
 					LaunchInternalApiOnStartup: LookupCurrentValue("LaunchInternalApiOnStartup"),
 					LaunchWebPortalOnStartup: LookupCurrentValue("LaunchWebPortalOnStartup"),
 					ParseEmojis: LookupCurrentValue("ParseEmojis")
 				})
 			})
+
+			if (!response.ok) {
+				throw new Error("Saving the global settings failed with status " + response.status);
+			}
 
 			M.toast({html: "Global settings have been saved successfully."})
 		} catch (ex) {
@@ -932,6 +957,20 @@
 			}
 		}
 	}
+
+	window.addEventListener("pageshow", function (event) {
+		if (!event.persisted) {
+			return;
+		}
+
+		const loginButton = document.getElementById("twitch-login-button");
+		if (loginButton) {
+			loginButton.classList.remove("disabled");
+		}
+
+		LoadTwitchState();
+		LoadGlobalState();
+	});
 
 	OnLoad();
 </script>

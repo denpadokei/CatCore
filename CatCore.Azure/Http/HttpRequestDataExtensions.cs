@@ -7,6 +7,39 @@ using Microsoft.Azure.Functions.Worker.Http;
 
 namespace CatCore.Azure.Http
 {
+	/// <summary>
+	/// Outcome of reading an application/x-www-form-urlencoded request body.
+	/// </summary>
+	internal enum FormBodyReadStatus
+	{
+		/// <summary>
+		/// The body was non-empty, within the size limit and parsed into the returned collection.
+		/// </summary>
+		Success,
+
+		/// <summary>
+		/// The request had no body or an empty body.
+		/// </summary>
+		Empty,
+
+		/// <summary>
+		/// The body exceeded the size limit and was ignored; the returned collection is empty.
+		/// </summary>
+		TooLarge,
+	}
+
+	internal readonly struct FormCollectionReadResult
+	{
+		public NameValueCollection Values { get; }
+		public FormBodyReadStatus Status { get; }
+
+		public FormCollectionReadResult(NameValueCollection values, FormBodyReadStatus status)
+		{
+			Values = values;
+			Status = status;
+		}
+	}
+
 	internal static class HttpRequestDataExtensions
 	{
 		private const int MaxFormBodyLength = 4096;
@@ -17,9 +50,19 @@ namespace CatCore.Azure.Http
 		/// </summary>
 		public static async Task<NameValueCollection> ReadFormCollectionAsync(this HttpRequestData request)
 		{
+			var result = await request.ReadFormCollectionWithStatusAsync().ConfigureAwait(false);
+			return result.Values;
+		}
+
+		/// <summary>
+		/// Reads a small application/x-www-form-urlencoded body and reports why an empty collection was
+		/// returned, so callers can distinguish an oversized body from a missing one in their diagnostics.
+		/// </summary>
+		public static async Task<FormCollectionReadResult> ReadFormCollectionWithStatusAsync(this HttpRequestData request)
+		{
 			if (request.Body == null)
 			{
-				return new NameValueCollection();
+				return new FormCollectionReadResult(new NameValueCollection(), FormBodyReadStatus.Empty);
 			}
 
 			using var reader = new StreamReader(request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
@@ -36,12 +79,17 @@ namespace CatCore.Azure.Http
 				totalRead += read;
 			}
 
-			if (totalRead == 0 || totalRead > MaxFormBodyLength)
+			if (totalRead == 0)
 			{
-				return new NameValueCollection();
+				return new FormCollectionReadResult(new NameValueCollection(), FormBodyReadStatus.Empty);
 			}
 
-			return HttpUtility.ParseQueryString(new string(buffer, 0, totalRead));
+			if (totalRead > MaxFormBodyLength)
+			{
+				return new FormCollectionReadResult(new NameValueCollection(), FormBodyReadStatus.TooLarge);
+			}
+
+			return new FormCollectionReadResult(HttpUtility.ParseQueryString(new string(buffer, 0, totalRead)), FormBodyReadStatus.Success);
 		}
 	}
 }

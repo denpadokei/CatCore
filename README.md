@@ -43,9 +43,16 @@ the library or sent to a server:
 - Because of that contract change, deploy the Azure Functions before distributing a client build that
   uses it. The functions still accept the old query parameters, so older clients keep working.
 
-> **Token storage:** CatCore stores the credentials as a JSON file in its data folder, protected only by
-> the permissions of your user account. Locally obtained refresh tokens can be renewed without a client
-> secret, so keep the data folder private and do not share it.
+> **Token storage:** On Windows, CatCore stores credentials in a `CCRED` container protected with
+> Windows DPAPI in the `CurrentUser` scope, so the file is bound to the current Windows account and
+> machine and is not portable across accounts or machines. Existing plaintext credentials files are
+> migrated automatically to the protected container on Windows. On Linux and macOS, credentials are
+> stored as plain JSON with best-effort owner-only file permissions, so their protection relies on the
+> permissions of the data folder and your user account. Locally obtained refresh tokens can be renewed
+> without a client secret, so keep the data folder private and do not share it.
+
+The local portal's login and logout endpoints only accept `POST` requests and require the portal's
+per-startup CSRF token (the embedded portal page sends it back in the `X-CSRF-Token` header).
 
 Tokens that were obtained through the sign-in service before the fallback stay valid. When the service is
 unreachable, CatCore also tries to refresh those locally; if Twitch rejects that (because they belong to

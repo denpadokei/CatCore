@@ -38,18 +38,36 @@ namespace CatCore.Azure.Services.Twitch
 				return HttpStatusCode.TooManyRequests;
 			}
 
+			if (TwitchStatus == HttpStatusCode.RequestTimeout)
+			{
+				// Twitch timed out waiting for the request; report a retryable gateway timeout instead of
+				// a client error so the caller keeps its credentials and retries later.
+				return HttpStatusCode.GatewayTimeout;
+			}
+
 			if (TwitchStatus.HasValue && (int)TwitchStatus.Value >= 500)
 			{
 				return HttpStatusCode.BadGateway;
 			}
 
-			if (ErrorMessage != null &&
-			    (ErrorMessage.IndexOf("invalid grant", StringComparison.OrdinalIgnoreCase) >= 0
-			     || ErrorMessage.IndexOf("invalid client", StringComparison.OrdinalIgnoreCase) >= 0))
+			if (ErrorMessage != null)
 			{
-				return HttpStatusCode.BadRequest;
+				if (ErrorMessage.IndexOf("invalid client", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					// Twitch rejects requests whose client id/secret configuration is wrong (including
+					// "invalid client secret"). This is a server configuration problem, not a rejection of the
+					// user's token, so report a retryable gateway error and do not let the client discard the
+					// user's locally stored credentials.
+					return HttpStatusCode.BadGateway;
+				}
+
+				if (ErrorMessage.IndexOf("invalid grant", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					return HttpStatusCode.BadRequest;
+				}
 			}
 
+			// Everything else is treated as a token rejection.
 			return HttpStatusCode.Unauthorized;
 		}
 	}

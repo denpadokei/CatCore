@@ -6,12 +6,13 @@ using System.Text;
 namespace CatCore.Helpers
 {
 	/// <summary>
-	/// Guards the state-changing portal endpoints (Twitch login/logout) against cross-site request
-	/// forgery. The portal page is embedded with a per-startup random CSRF token that clients must
-	/// echo back in the <see cref="CsrfTokenHeaderName"/> header, mirroring the defense strategy of
-	/// the OAuth <c>state</c> validation: a CSPRNG token, a constant-time comparison and rejecting
-	/// invalid values outright. The Origin/Referer check is defense in depth only, because browsers
-	/// and local clients may omit those headers.
+	/// Guards the state-changing portal endpoints (Twitch login/logout and settings state updates)
+	/// against cross-site request forgery. The portal page is embedded with a per-startup random
+	/// CSRF token that clients must echo back in the <see cref="CsrfTokenHeaderName"/> header,
+	/// mirroring the defense strategy of the OAuth <c>state</c> validation: a CSPRNG token, a
+	/// constant-time comparison and rejecting invalid values outright. The Origin/Referer check is
+	/// defense in depth only, because browsers and local clients may omit those headers. Reading the
+	/// settings state stays open because it does not change anything.
 	/// </summary>
 	internal static class PortalRequestGuard
 	{
@@ -43,10 +44,30 @@ namespace CatCore.Helpers
 			       || string.Equals(endpointSegment, "logout", StringComparison.Ordinal);
 		}
 
+		/// <summary>Returns whether the given endpoint segment accepts settings updates through POST.</summary>
+		public static bool IsSettingsStateEndpoint(string? endpointSegment)
+		{
+			return string.Equals(endpointSegment, "state", StringComparison.Ordinal);
+		}
+
 		/// <summary>Returns whether the request method is POST, the only accepted method for state-changing endpoints.</summary>
 		public static bool IsPostMethod(string? httpMethod)
 		{
 			return string.Equals(httpMethod, "POST", StringComparison.OrdinalIgnoreCase);
+		}
+
+		/// <summary>
+		/// Compares two strings without early-exiting on the first difference, so the
+		/// comparison time does not depend on the position of the first mismatching character.
+		/// </summary>
+		public static bool ConstantTimeEquals(string? expected, string? provided)
+		{
+			if (expected == null || provided == null)
+			{
+				return false;
+			}
+
+			return FixedTimeEquals(Encoding.UTF8.GetBytes(expected), Encoding.UTF8.GetBytes(provided));
 		}
 
 		/// <summary>
@@ -60,7 +81,7 @@ namespace CatCore.Helpers
 				return false;
 			}
 
-			return FixedTimeEquals(Encoding.UTF8.GetBytes(expectedToken), Encoding.UTF8.GetBytes(providedToken));
+			return ConstantTimeEquals(expectedToken, providedToken);
 		}
 
 		/// <summary>
@@ -90,22 +111,33 @@ namespace CatCore.Helpers
 		}
 
 		/// <summary>
-		/// Validates a request against a state-changing portal endpoint (Twitch login/logout) in one
-		/// pass. Returns the HTTP status code the request must be rejected with, or <c>null</c> when
-		/// the request may proceed.
+		/// Validates a request against a protected portal endpoint (Twitch login/logout or a settings
+		/// state POST) in one pass. Returns the HTTP status code the request must be rejected with,
+		/// or <c>null</c> when the request may proceed.
 		/// </summary>
 		public static int? EvaluateStateChangingRequest(string? endpointSegment, string? httpMethod, string? expectedCsrfToken, string? providedCsrfToken,
 			string? origin, string? referer, string? requestAuthority, string? configuredAuthority)
 		{
-			if (!IsStateChangingEndpoint(endpointSegment))
+			if (IsStateChangingEndpoint(endpointSegment))
+			{
+				if (!IsPostMethod(httpMethod))
+				{
+					// Login and logout change the authorization state, so only POST is accepted.
+					return 405;
+				}
+			}
+			else if (IsSettingsStateEndpoint(endpointSegment))
+			{
+				// Reading the settings state stays open; updating it is CSRF-protected like the
+				// login/logout endpoints.
+				if (!IsPostMethod(httpMethod))
+				{
+					return null;
+				}
+			}
+			else
 			{
 				return null;
-			}
-
-			if (!IsPostMethod(httpMethod))
-			{
-				// Login and logout change the authorization state, so only POST is accepted.
-				return 405;
 			}
 
 			if (!ValidateCsrfToken(expectedCsrfToken, providedCsrfToken))

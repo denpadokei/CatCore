@@ -48,8 +48,9 @@ namespace CatCore.Services.Credentials
 
 	/// <summary>
 	/// Transforms credentials between their in-memory representation (a JSON payload) and their at-rest
-	/// representation in the credentials file. Implementations own their own container framing, which is how a
-	/// stored file can be told apart from a legacy plaintext JSON file.
+	/// representation in the credentials file. Container framing is shared through
+	/// <see cref="CredentialsContainer"/>, so every protector can tell a stored container apart from a
+	/// legacy plaintext JSON file and preserve files it cannot decrypt.
 	/// </summary>
 	internal interface ICredentialsProtector
 	{

@@ -104,12 +104,15 @@ namespace CatCore.Services
 		{
 			var request = ctx.Request;
 			using var response = ctx.Response;
+			response.Headers["X-Frame-Options"] = "DENY";
+			response.Headers["Content-Security-Policy"] = "frame-ancestors 'none'";
+			response.Headers["Cache-Control"] = "no-store";
 			try
 			{
 				var requestHandled = false;
 
 #if DEBUG
-				_logger.Debug("New incoming request {Method} {RequestUrl}", request.HttpMethod, request.Url.AbsoluteUri);
+				_logger.Debug("New incoming request {Method} {RequestPath}", request.HttpMethod, request.Url.AbsolutePath);
 #endif
 
 				if (request.Url.AbsolutePath.StartsWith("/api"))
@@ -129,14 +132,14 @@ namespace CatCore.Services
 
 				if (!requestHandled)
 				{
-					_logger.Warning("{Method} {RequestUrl} went unhandled", request.HttpMethod, request.Url.AbsoluteUri);
+					_logger.Warning("{Method} {RequestPath} went unhandled", request.HttpMethod, request.Url.AbsolutePath);
 
 					response.StatusCode = 404;
 				}
 #if DEBUG
 				else
 				{
-					_logger.Debug("Successfully handled {Method} {RequestUrl}", request.HttpMethod, request.Url.AbsoluteUri);
+					_logger.Debug("Successfully handled {Method} {RequestPath}", request.HttpMethod, request.Url.AbsolutePath);
 				}
 #endif
 			}
@@ -169,35 +172,58 @@ namespace CatCore.Services
 				case "authcode_callback" when request.HttpMethod == "GET":
 					string? code = null;
 					string? state = null;
+					string? callbackError = null;
+					string? callbackErrorDescription = null;
 					var queryString = request.Url.Query;
 					if (!string.IsNullOrEmpty(queryString))
 					{
 						foreach (var parameterPair in queryString.Substring(1).Split(new[] {'&'}, StringSplitOptions.RemoveEmptyEntries))
 						{
-							var kvp = parameterPair.Split('=');
-							if (kvp.Length < 2)
+							var separatorIndex = parameterPair.IndexOf('=');
+							if (separatorIndex <= 0)
 							{
 								continue;
 							}
 
-							switch (kvp[0])
+							var key = parameterPair.Substring(0, separatorIndex);
+							var value = DecodeQueryValue(parameterPair.Substring(separatorIndex + 1));
+							switch (key)
 							{
 								case "code":
-									code = kvp[1];
+									code = value;
 									break;
 								case "state":
-									state = kvp[1];
+									state = value;
+									break;
+								case "error":
+									callbackError = value;
+									break;
+								case "error_description":
+									callbackErrorDescription = value;
 									break;
 							}
 						}
 					}
 
 					string? postAuthorizationRedirectUri = null;
-					if (code != null)
+					if (!string.IsNullOrWhiteSpace(code))
 					{
 						postAuthorizationRedirectUri = await _twitchAuthService
-							.GetTokensByAuthorizationCode(code, request.Url.GetLeftPart(UriPartial.Path), state)
+							.GetTokensByAuthorizationCode(code!, request.Url.GetLeftPart(UriPartial.Path), state)
 							.ConfigureAwait(false);
+					}
+					else if (!string.IsNullOrWhiteSpace(callbackError) || !string.IsNullOrWhiteSpace(callbackErrorDescription))
+					{
+						var errorDetail = !string.IsNullOrWhiteSpace(callbackError) && !string.IsNullOrWhiteSpace(callbackErrorDescription)
+							? $"{callbackError}: {callbackErrorDescription}"
+							: callbackErrorDescription ?? callbackError;
+						var authorizationError = $"Twitch did not authorize the login: {errorDetail}";
+						if (authorizationError.Length > 300)
+						{
+							authorizationError = authorizationError.Substring(0, 300);
+						}
+
+						_twitchAuthService.ReportAuthorizationError(authorizationError);
 					}
 
 					response.Redirect(postAuthorizationRedirectUri ?? request.Url.GetLeftPart(UriPartial.Authority));
@@ -207,24 +233,24 @@ namespace CatCore.Services
 					response.ContentEncoding = Encoding.UTF8;
 					response.ContentType = "application/json";
 
-					var pendingDeviceAuthorization = _twitchAuthService.PendingDeviceAuthorization;
-					// Do not validate or refresh the old token pair while a device login is pending:
-					// the portal polls this endpoint every few seconds and must not trigger a
-					// validate + refresh cycle (including the back-end timeout) on every poll.
-					var loggedInUserInfo = pendingDeviceAuthorization != null
-						? _twitchAuthService.FetchLoggedInUserInfo()
-						: await _twitchAuthService.FetchLoggedInUserInfoWithRefresh().ConfigureAwait(false);
+					var authState = await _twitchAuthService.FetchStateSnapshot().ConfigureAwait(false);
+					var loggedInUserInfo = authState.LoggedInUser;
 					var userInfos = loggedInUserInfo != null
 						? await _twitchChannelManagementService.GetAllChannelsEnriched().ConfigureAwait(false)
 						: null;
 
 					await JsonSerializer
-						.SerializeAsync(response.OutputStream, new TwitchStateResponseDto(_twitchAuthService.TokenIsValid, loggedInUserInfo, userInfos, _settingsService.Config.TwitchConfig,
-							pendingDeviceAuthorization, _twitchAuthService.LocalAuthorizationError))
+						.SerializeAsync(response.OutputStream, new TwitchStateResponseDto(authState.TokenIsValid && loggedInUserInfo != null, loggedInUserInfo, userInfos, _settingsService.Config.TwitchConfig,
+							authState.PendingDeviceAuthorization, authState.LocalAuthorizationError))
 						.ConfigureAwait(false);
 
 					return true;
 				case "state" when request.HttpMethod == "POST":
+					if (RejectIfCsrfInvalid("state", request, response))
+					{
+						return true;
+					}
+
 					var twitchStateRequestDto = await JsonSerializer.DeserializeAsync<TwitchStateRequestDto>(request.InputStream).ConfigureAwait(false);
 					using (_settingsService.ChangeTransaction())
 					{
@@ -306,6 +332,13 @@ namespace CatCore.Services
 					.GetLoginUrl($"{request.Url.GetLeftPart(UriPartial.Authority)}/api/twitch/authcode_callback")
 					.ConfigureAwait(false);
 
+				if (loginUrl == null)
+				{
+					_logger.Warning("Could not start the Twitch login; no authorization flow could be started");
+					response.StatusCode = (int)HttpStatusCode.ServiceUnavailable;
+					return true;
+				}
+
 				// Answer with the login URL as JSON instead of a redirect: the portal sends the CSRF
 				// token in a custom header through fetch, and a cross-origin redirect to Twitch could
 				// not be followed from JavaScript.
@@ -324,6 +357,35 @@ namespace CatCore.Services
 			return true;
 		}
 
+		private bool RejectIfCsrfInvalid(string endpointSegment, HttpListenerRequest request, HttpListenerResponse response)
+		{
+			var rejectionStatusCode = PortalRequestGuard.EvaluateStateChangingRequest(endpointSegment, request.HttpMethod, _csrfToken,
+				request.Headers[PortalRequestGuard.CsrfTokenHeaderName], request.Headers["Origin"], request.Headers["Referer"],
+				request.Url.GetLeftPart(UriPartial.Authority), PortalAuthority);
+			if (rejectionStatusCode != 403)
+			{
+				return false;
+			}
+
+			// Never log header values here: the CSRF token must not end up in log files.
+			_logger.Warning("Rejected {Method} {RequestPath}: the request did not present the CSRF token of the local portal or did not originate from it",
+				request.HttpMethod, request.Url.AbsolutePath);
+			response.StatusCode = (int)HttpStatusCode.Forbidden;
+			return true;
+		}
+
+		private static string DecodeQueryValue(string value)
+		{
+			try
+			{
+				return Uri.UnescapeDataString(value.Replace('+', ' '));
+			}
+			catch (UriFormatException)
+			{
+				return value;
+			}
+		}
+
 		private async Task<bool> HandleGlobalApiRequest(HttpListenerRequest request, HttpListenerResponse response)
 		{
 			switch (request.Url.Segments.ElementAtOrDefault(3))
@@ -335,6 +397,11 @@ namespace CatCore.Services
 
 					return true;
 				case "state" when request.HttpMethod == "POST":
+					if (RejectIfCsrfInvalid("state", request, response))
+					{
+						return true;
+					}
+
 					var globalStateRequestDto = await JsonSerializer.DeserializeAsync<GlobalStateRequestDto>(request.InputStream).ConfigureAwait(false);
 					using (_settingsService.ChangeTransaction())
 					{

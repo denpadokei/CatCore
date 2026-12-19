@@ -768,6 +768,391 @@ namespace CatCoreTests
 			}
 		}
 
+		[Fact]
+		public async Task DeviceLoginClearsPendingBeforeValidationAndStateDoesNotExposeIncompleteLogin()
+		{
+			using var validateStarted = new ManualResetEventSlim(false);
+			using var releaseValidate = new ManualResetEventSlim(false);
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					throw new HttpRequestException("The CatCore auth back-end is down");
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/device", StringComparison.Ordinal))
+				{
+					return JsonResponse(DeviceAuthorizationJson());
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					return JsonResponse(TokenJson("device-access", "device-refresh"));
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					validateStarted.Set();
+					releaseValidate.Wait(TimeSpan.FromSeconds(10));
+					return JsonResponse(ValidationJson());
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			try
+			{
+				var loginUrl = await authService.GetLoginUrl("https://localhost/callback");
+				loginUrl.Should().Be(DEVICE_VERIFICATION_URI);
+				validateStarted.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue();
+
+				// The pending authorization is cleared before validation completes.
+				authService.PendingDeviceAuthorization.Should().BeNull();
+				authService.HasTokens.Should().BeTrue();
+
+				var snapshotTask = authService.FetchStateSnapshot();
+				await Task.Delay(100);
+				snapshotTask.IsCompleted.Should().BeFalse("state must wait for the in-flight validation before exposing the completed login");
+
+				releaseValidate.Set();
+				var snapshot = await snapshotTask;
+				snapshot.PendingDeviceAuthorization.Should().BeNull();
+				snapshot.LoggedInUser.Should().NotBeNull();
+				snapshot.LoggedInUser!.Value.LoginName.Should().Be("tester");
+				snapshot.TokenIsValid.Should().BeTrue();
+				snapshot.LocalAuthorizationError.Should().BeNull();
+			}
+			finally
+			{
+				releaseValidate.Set();
+				await authService.RevokeTokens();
+			}
+		}
+
+		[Fact]
+		public async Task RefreshTokensSucceedsWhenPostRefreshValidationFailsWithARequestException()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.AuthBackend);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					throw new HttpRequestException("validate endpoint is temporarily unreachable");
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var refreshed = await authService.RefreshTokens(force: true);
+
+			refreshed.Should().BeTrue();
+			authService.AccessToken.Should().Be("new-access");
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.AccessToken.Should().Be("new-access");
+			storedCredentials.RefreshToken.Should().Be("new-refresh");
+		}
+
+		[Fact]
+		public async Task RevokeTokensClearsLocalCredentialsWhenTheRevokeRequestFails()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddHours(1), TwitchTokenSources.LocalDeviceCode);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/revoke", StringComparison.Ordinal))
+				{
+					throw new HttpRequestException("revoke endpoint is unreachable");
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var revoked = await authService.RevokeTokens();
+
+			revoked.Should().BeFalse();
+			authService.HasTokens.Should().BeFalse();
+			authService.AccessToken.Should().BeNull();
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.AccessToken.Should().BeNull();
+			storedCredentials.RefreshToken.Should().BeNull();
+		}
+
+		[Fact]
+		public async Task GetLoginUrlReturnsNullWhenTheDeviceFlowCannotBeStarted()
+		{
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					throw new HttpRequestException("The CatCore auth back-end is down");
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/device", StringComparison.Ordinal))
+				{
+					return new HttpResponseMessage(HttpStatusCode.BadRequest);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var loginUrl = await authService.GetLoginUrl("https://localhost/callback");
+
+			loginUrl.Should().BeNull();
+			authService.PendingDeviceAuthorization.Should().BeNull();
+			authService.LocalAuthorizationError.Should().NotBeNullOrWhiteSpace();
+
+			// Starting a new login clears the previous failure.
+			var authorizationUrl = authService.AuthorizationUrl("https://localhost/callback");
+			authorizationUrl.Should().StartWith("https://id.twitch.tv/oauth2/authorize");
+			authService.LocalAuthorizationError.Should().BeNull();
+		}
+
+		[Fact]
+		public async Task RefreshTokensRetriesPersistingPendingCredentialsBeforeReturningSuccess()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.LocalDeviceCode);
+
+			var tokenRequestCount = 0;
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					tokenRequestCount++;
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return JsonResponse(ValidationJson());
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, null);
+
+			try
+			{
+				// Block persistence by replacing the data folder with a file.
+				Directory.Delete(_dataPath, recursive: true);
+				File.WriteAllText(_dataPath, "blocked");
+
+				var firstRefresh = await authService.RefreshTokens(force: true);
+				firstRefresh.Should().BeFalse();
+				authService.AccessToken.Should().Be("new-access");
+				tokenRequestCount.Should().Be(1);
+
+				var blockedRetry = await authService.RefreshTokens();
+				blockedRetry.Should().BeFalse();
+				tokenRequestCount.Should().Be(1, "retrying pending persistence must not rotate the tokens again");
+
+				File.Delete(_dataPath);
+				Directory.CreateDirectory(_dataPath);
+
+				var retried = await authService.RefreshTokens();
+				retried.Should().BeTrue();
+				tokenRequestCount.Should().Be(1);
+
+				var storedCredentials = LoadStoredCredentials();
+				storedCredentials.AccessToken.Should().Be("new-access");
+				storedCredentials.RefreshToken.Should().Be("new-refresh");
+			}
+			finally
+			{
+				if (File.Exists(_dataPath))
+				{
+					File.Delete(_dataPath);
+				}
+			}
+		}
+
+		[Fact]
+		public async Task AuthBackendUriMustUseHttpsUnlessItIsLoopback()
+		{
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					throw new InvalidOperationException("A non-loopback HTTP auth back-end must not be used");
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/device", StringComparison.Ordinal))
+				{
+					return JsonResponse(DeviceAuthorizationJson());
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, $"http://{AUTH_BACKEND_HOST}/auth/");
+
+			try
+			{
+				var loginUrl = await authService.GetLoginUrl("https://localhost/callback");
+
+				loginUrl.Should().Be(DEVICE_VERIFICATION_URI);
+				handler.Requests.Should().NotContain(request => IsAuthBackendRequest(request));
+			}
+			finally
+			{
+				await authService.RevokeTokens();
+			}
+		}
+
+		[Fact]
+		public async Task AuthorizationErrorsAreReportedAndCleared()
+		{
+			var handler = new StubHttpMessageHandler((request, _) => new HttpResponseMessage(HttpStatusCode.OK));
+			var authService = CreateAuthService(handler);
+
+			var authorizationUrl = authService.AuthorizationUrl("https://localhost/callback");
+			var state = ExtractState(authorizationUrl);
+			var redirectUri = await authService.GetTokensByAuthorizationCode("code-1", "https://localhost/callback", state + "0");
+
+			redirectUri.Should().BeNull();
+			authService.LocalAuthorizationError.Should().NotBeNullOrWhiteSpace();
+
+			authService.AuthorizationUrl("https://localhost/callback");
+			authService.LocalAuthorizationError.Should().BeNull();
+
+			authService.ReportAuthorizationError("Twitch did not authorize the login: access_denied");
+			authService.LocalAuthorizationError.Should().Contain("access_denied");
+
+			await authService.RevokeTokens();
+			authService.LocalAuthorizationError.Should().BeNull();
+		}
+
+		[Fact]
+		public async Task LocalRefreshPermanentRejectionWithoutABackendMarksReauthorizationRequired()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.LocalDeviceCode);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					return JsonResponse("{\"status\":400,\"message\":\"invalid refresh token\"}", HttpStatusCode.BadRequest);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, null);
+
+			var refreshed = await authService.RefreshTokens(force: true);
+
+			refreshed.Should().BeFalse();
+			authService.Status.Should().Be(AuthenticationStatus.Unauthorized);
+			authService.HasTokens.Should().BeTrue();
+			handler.Requests.Should().ContainSingle(request => request.RequestUri!.AbsolutePath.EndsWith("/token", StringComparison.Ordinal));
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.RefreshToken.Should().Be("old-refresh");
+		}
+
+		[Fact]
+		public async Task LocalRefreshTransientFailureWithoutABackendDoesNotRequireReauthorization()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.LocalDeviceCode);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, null);
+
+			var refreshed = await authService.RefreshTokens(force: true);
+
+			refreshed.Should().BeFalse();
+			authService.Status.Should().NotBe(AuthenticationStatus.Unauthorized);
+			authService.HasTokens.Should().BeTrue();
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.RefreshToken.Should().Be("old-refresh");
+		}
+
+		[Fact]
+		public async Task PermanentValidationFailureAfterBackendRefreshReturnsFalseWithoutALocalRetry()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.AuthBackend);
+
+			var backendRefreshCount = 0;
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					backendRefreshCount++;
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var refreshed = await authService.RefreshTokens(force: true);
+
+			refreshed.Should().BeFalse();
+			authService.Status.Should().Be(AuthenticationStatus.Unauthorized);
+			backendRefreshCount.Should().Be(1);
+			handler.Requests.Should().NotContain(request => request.RequestUri!.AbsolutePath.EndsWith("/token", StringComparison.Ordinal));
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.AccessToken.Should().Be("new-access");
+			storedCredentials.RefreshToken.Should().Be("new-refresh");
+		}
+
+		[Fact]
+		public async Task PermanentValidationFailureAfterLocalRefreshReturnsFalse()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.LocalDeviceCode);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, null);
+
+			var refreshed = await authService.RefreshTokens(force: true);
+
+			refreshed.Should().BeFalse();
+			authService.Status.Should().Be(AuthenticationStatus.Unauthorized);
+			authService.AccessToken.Should().Be("new-access");
+			handler.Requests.Should().NotContain(request => IsAuthBackendRequest(request));
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.AccessToken.Should().Be("new-access");
+			storedCredentials.RefreshToken.Should().Be("new-refresh");
+		}
+
 		private static string ExtractState(string authorizationUrl)
 		{
 			var match = Regex.Match(authorizationUrl, "[?&]state=([0-9a-f]+)");
@@ -775,13 +1160,13 @@ namespace CatCoreTests
 			return match.Groups[1].Value;
 		}
 
-		private TwitchAuthService CreateAuthService(StubHttpMessageHandler handler)
+		private TwitchAuthService CreateAuthService(StubHttpMessageHandler handler, string? authServerUri = "https://catcore.test/auth/")
 		{
 			Directory.CreateDirectory(_dataPath);
 			return new TwitchAuthService(
 				new LoggerConfiguration().CreateLogger(),
 				new TestKittenPathProvider(_dataPath),
-				new TestConstants(),
+				new TestConstants(authServerUri),
 				new Version(2, 0, 0),
 				handler,
 				new PlaintextCredentialsProtector());
@@ -900,9 +1285,16 @@ namespace CatCoreTests
 
 		private sealed class TestConstants : ConstantsBase
 		{
+			private readonly string? _authServerUri;
+
+			public TestConstants(string? authServerUri)
+			{
+				_authServerUri = authServerUri;
+			}
+
 			internal override string TwitchClientId => "test-client-id";
 
-			internal override string CatCoreAuthServerUri => $"https://{AUTH_BACKEND_HOST}/auth/";
+			internal override string CatCoreAuthServerUri => _authServerUri!;
 		}
 	}
 }

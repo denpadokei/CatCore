@@ -28,6 +28,18 @@ namespace CatCore.Services
 
 		protected T Credentials { get; private set; } = null!;
 
+		/// <summary>
+		/// Set when <see cref="Credentials"/> holds credentials that were updated in memory but could not be
+		/// persisted to disk yet. Either <see cref="UpdateCredentials"/> or
+		/// <see cref="TryPersistPendingCredentials"/> clears it after a successful <see cref="Store"/>.
+		/// </summary>
+		private bool _hasPendingPersistence;
+
+		/// <summary>
+		/// Indicates whether the in-memory credentials have not been persisted to disk after a failed write.
+		/// </summary>
+		protected bool HasPendingPersistence => _hasPendingPersistence;
+
 		public event Action? OnCredentialsChanged;
 
 		protected KittenCredentialsProvider(ILogger logger, IKittenPathProvider pathProvider, ICredentialsProtector credentialsProtector)
@@ -53,31 +65,21 @@ namespace CatCore.Services
 
 		private bool Store()
 		{
+			return StoreCore(onlyIfPending: false);
+		}
+
+		private bool StoreCore(bool onlyIfPending)
+		{
 			try
 			{
 				_locker.Wait();
 
-				_logger.Information("Storing credentials for service {ServiceType}", ServiceType);
-
-				if (!Directory.Exists(_pathProvider.DataPath))
+				if (onlyIfPending && !_hasPendingPersistence)
 				{
-					Directory.CreateDirectory(_pathProvider.DataPath);
+					return true;
 				}
 
-				WriteToDiskNoSafeGuards(Credentials);
-
-				try
-				{
-					OnCredentialsChanged?.Invoke();
-				}
-				catch (Exception e)
-				{
-					// A failing subscriber must not make a successful disk write look like a
-					// persistence failure.
-					_logger.Error(e, "A subscriber of OnCredentialsChanged for service {ServiceType} threw", ServiceType);
-				}
-
-				return true;
+				return PersistUnderLock();
 			}
 			catch (Exception e)
 			{
@@ -90,6 +92,32 @@ namespace CatCore.Services
 			}
 		}
 
+		private bool PersistUnderLock()
+		{
+			_logger.Information("Storing credentials for service {ServiceType}", ServiceType);
+
+			if (!Directory.Exists(_pathProvider.DataPath))
+			{
+				Directory.CreateDirectory(_pathProvider.DataPath);
+			}
+
+			WriteToDiskNoSafeGuards(Credentials);
+			_hasPendingPersistence = false;
+
+			try
+			{
+				OnCredentialsChanged?.Invoke();
+			}
+			catch (Exception e)
+			{
+				// A failing subscriber must not make a successful disk write look like a
+				// persistence failure.
+				_logger.Error(e, "A subscriber of OnCredentialsChanged for service {ServiceType} threw", ServiceType);
+			}
+
+			return true;
+		}
+
 		/// <summary>
 		/// Updates the in-memory credentials and persists them when they changed. Returns
 		/// <c>false</c> when persistence failed, so callers can avoid treating a refresh as
@@ -97,10 +125,33 @@ namespace CatCore.Services
 		/// </summary>
 		protected bool UpdateCredentials(T credentials)
 		{
-			var shouldStore = !credentials.Equals(Credentials);
-			Credentials = credentials;
+			var changed = !credentials.Equals(Credentials);
+			if (changed)
+			{
+				Credentials = credentials;
+				// Mark the updated credentials as pending before attempting the write: if Store() fails the
+				// flag stays set so TryPersistPendingCredentials() (or an equal UpdateCredentials call) can
+				// retry persisting the in-memory credentials later.
+				_hasPendingPersistence = true;
+			}
+			else if (!_hasPendingPersistence)
+			{
+				return true;
+			}
 
-			return !shouldStore || Store();
+			// Persist both when the credentials changed and when they equal the in-memory credentials but a
+			// previous persistence attempt failed; reporting success in the latter case would lose them on restart.
+			return Store();
+		}
+
+		/// <summary>
+		/// Retries persisting the current in-memory credentials when a previous <see cref="UpdateCredentials"/>
+		/// updated them but failed to write them to disk. Returns <c>true</c> when there is nothing pending or
+		/// when the write now succeeded, and <c>false</c> when persisting still fails.
+		/// </summary>
+		protected bool TryPersistPendingCredentials()
+		{
+			return StoreCore(onlyIfPending: true);
 		}
 
 		private void Load()
@@ -122,6 +173,9 @@ namespace CatCore.Services
 					return;
 				}
 
+				// An existing file may have been created with a permissive umask by an older build.
+				RestrictFilePermissionsBestEffort(_credentialsFilePath);
+
 				var fileBytes = File.ReadAllBytes(_credentialsFilePath);
 
 				switch (_credentialsProtector.TryUnprotect(fileBytes, out var jsonBytes))
@@ -136,6 +190,9 @@ namespace CatCore.Services
 
 						// The container was unprotected, but its payload is no longer valid JSON. There are no
 						// recoverable credentials left in it, so replace it with a fresh protected empty file.
+						_logger.Warning(
+							"The credentials container for service {ServiceType} at {CredentialsFilePath} was unprotected but did not contain a valid credentials payload; "
+							+ "the file will be replaced with a fresh empty container and a new login may be required", ServiceType, _credentialsFilePath);
 						WriteToDiskNoSafeGuards(Credentials = new T());
 						return;
 					}
@@ -143,8 +200,9 @@ namespace CatCore.Services
 					case CredentialsUnprotectStatus.ForeignOrCorruptContainer:
 					{
 						_logger.Error(
-							"The stored credentials for service {ServiceType} could not be unprotected, most likely because they were written under a different Windows account "
-							+ "or on a different machine; the file was left untouched and a new login will be required", ServiceType);
+							"The stored credentials for service {ServiceType} at {CredentialsFilePath} look like a CatCore credentials container but could not be unprotected, "
+							+ "most likely because they were written under a different Windows account or on a different machine, or because they were written with a protection facility "
+							+ "not available on this platform; the file was left untouched and a new login will be required", ServiceType, _credentialsFilePath);
 						Credentials = new T();
 						return;
 					}
@@ -152,8 +210,8 @@ namespace CatCore.Services
 					case CredentialsUnprotectStatus.UnknownContainerVersion:
 					{
 						_logger.Error(
-							"The stored credentials for service {ServiceType} were written by a newer version of CatCore and cannot be read by this version; "
-							+ "the file was left untouched and a new login will be required", ServiceType);
+							"The stored credentials for service {ServiceType} at {CredentialsFilePath} were written by a newer version of CatCore and cannot be read by this version; "
+							+ "the file was left untouched and a new login will be required", ServiceType, _credentialsFilePath);
 						Credentials = new T();
 						return;
 					}
@@ -171,6 +229,9 @@ namespace CatCore.Services
 
 						// A file that is neither a container nor valid JSON is corrupt; there are no recoverable
 						// credentials in it, so replace it with a fresh protected empty file, like before.
+						_logger.Warning(
+							"The stored credentials file for service {ServiceType} at {CredentialsFilePath} is neither a recognized credentials container nor valid JSON; "
+							+ "the corrupt file will be replaced with a fresh empty container", ServiceType, _credentialsFilePath);
 						WriteToDiskNoSafeGuards(Credentials = new T());
 						return;
 					}
@@ -223,17 +284,14 @@ namespace CatCore.Services
 				return;
 			}
 
-			var temporaryFilePath = $"{_credentialsFilePath}.tmp-{Guid.NewGuid():N}";
 			try
 			{
-				File.WriteAllBytes(temporaryFilePath, protectedBytes);
-				File.Replace(temporaryFilePath, _credentialsFilePath, null);
+				WriteProtectedBytesAtomically(protectedBytes);
 				_logger.Information("Migrated the stored credentials for service {ServiceType} from the legacy plaintext format to the protected container format", ServiceType);
 			}
 			catch (Exception e)
 			{
 				_logger.Error(e, "Failed to replace the legacy plaintext credentials file for service {ServiceType}; it was left untouched and the migration will be retried on the next start", ServiceType);
-				TryDeleteFileBestEffort(temporaryFilePath);
 			}
 		}
 
@@ -259,9 +317,58 @@ namespace CatCore.Services
 				throw new InvalidOperationException($"Failed to protect the credentials for service {ServiceType} before writing them to disk");
 			}
 
-			using var fileStream = File.Open(_credentialsFilePath, FileMode.Create, FileAccess.Write);
-			fileStream.Write(protectedBytes, 0, protectedBytes.Length);
-			fileStream.Flush(true);
+			WriteProtectedBytesAtomically(protectedBytes);
+		}
+
+		/// <summary>
+		/// Writes the at-rest bytes to a temporary file in the credentials directory, flushes it to disk and
+		/// atomically replaces the credentials file, so an interrupted write cannot truncate or corrupt the
+		/// previous file. The temporary file is cleaned up on failure and the previous file stays intact.
+		/// </summary>
+		private void WriteProtectedBytesAtomically(byte[] protectedBytes)
+		{
+			var temporaryFilePath = $"{_credentialsFilePath}.tmp-{Guid.NewGuid():N}";
+			try
+			{
+				using (var fileStream = new FileStream(temporaryFilePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+				{
+					fileStream.Write(protectedBytes, 0, protectedBytes.Length);
+					fileStream.Flush(true);
+				}
+
+				// Restrict the temp file before it becomes visible as the credentials file.
+				RestrictFilePermissionsBestEffort(temporaryFilePath);
+
+				if (File.Exists(_credentialsFilePath))
+				{
+					File.Replace(temporaryFilePath, _credentialsFilePath, null);
+				}
+				else
+				{
+					File.Move(temporaryFilePath, _credentialsFilePath);
+				}
+
+				// Re-apply on the final path so the credentials file is owner-only even if the platform's
+				// replace operation preserved the previous file's permissions.
+				RestrictFilePermissionsBestEffort(_credentialsFilePath);
+			}
+			catch
+			{
+				TryDeleteFileBestEffort(temporaryFilePath);
+				throw;
+			}
+		}
+
+		private void RestrictFilePermissionsBestEffort(string filePath)
+		{
+			if (CredentialsFilePermissions.TryRestrictToOwner(filePath, out var errorMessage))
+			{
+				return;
+			}
+
+			_logger.Warning(
+				"Failed to restrict the credentials file for service {ServiceType} at {CredentialsFilePath} to the current user: {Error}",
+				ServiceType, filePath, errorMessage);
 		}
 
 		private static bool BytesEqual(byte[] left, byte[] right)

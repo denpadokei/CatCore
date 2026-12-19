@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,8 +17,9 @@ namespace CatCoreTests
 {
 	/// <summary>
 	/// Tests for the at-rest protection of the credentials file: migration of legacy plaintext files to the
-	/// DPAPI-protected container format, preservation of files that cannot be unprotected, and persistence
-	/// failure handling. Tests that require DPAPI disable themselves on non-Windows platforms.
+	/// DPAPI-protected container format, preservation of files that cannot be unprotected, persistence
+	/// failure handling and owner-only permissions on Unix. Tests that require DPAPI or Unix tooling disable
+	/// themselves on unsupported platforms.
 	/// </summary>
 	public class CredentialsEncryptionTests : IDisposable
 	{
@@ -43,6 +45,50 @@ namespace CatCoreTests
 		private static byte[] SerializeTestCredentials(TestCredentials credentials)
 		{
 			return JsonSerializer.SerializeToUtf8Bytes(credentials, new JsonSerializerOptions { WriteIndented = true });
+		}
+
+		private TestCredentials? ReadStoredCredentials(ICredentialsProtector protector)
+		{
+			var fileBytes = File.ReadAllBytes(CredentialsFilePath);
+			protector.TryUnprotect(fileBytes, out var jsonBytes).Should().Be(CredentialsUnprotectStatus.Success);
+			return JsonSerializer.Deserialize<TestCredentials>(jsonBytes!);
+		}
+
+		private static byte[] CreateContainer(byte version, int payloadLength)
+		{
+			var container = new byte[CredentialsContainer.HeaderLength + payloadLength];
+			Buffer.BlockCopy(CredentialsContainer.Magic, 0, container, 0, CredentialsContainer.Magic.Length);
+			container[CredentialsContainer.Magic.Length] = version;
+			for (var i = 0; i < payloadLength; i++)
+			{
+				container[CredentialsContainer.HeaderLength + i] = (byte)(i * 7 + 13);
+			}
+
+			return container;
+		}
+
+		[DllImport("libc", EntryPoint = "chmod", SetLastError = true, CharSet = CharSet.Ansi)]
+		private static extern int UnixChmod(string pathname, uint mode);
+
+		private static string GetUnixPermissions(string filePath)
+		{
+			var statArguments = RuntimeInformation.IsOSPlatform(OSPlatform.OSX)
+				? new[] { "-f", "%Lp", filePath }
+				: new[] { "-c", "%a", filePath };
+			var startInfo = new ProcessStartInfo("stat")
+			{
+				RedirectStandardOutput = true,
+				UseShellExecute = false,
+			};
+			foreach (var argument in statArguments)
+			{
+				startInfo.ArgumentList.Add(argument);
+			}
+
+			using var process = Process.Start(startInfo)!;
+			var output = process.StandardOutput.ReadToEnd().Trim();
+			process.WaitForExit();
+			return output;
 		}
 
 		[Fact]
@@ -102,13 +148,7 @@ namespace CatCoreTests
 
 			// A container with a valid header but a payload that DPAPI cannot decrypt. This simulates a file
 			// that was written under a different Windows account or on a different machine.
-			var foreignBytes = new byte[Magic.Length + 1 + 32];
-			Encoding.ASCII.GetBytes("CCRED").CopyTo(foreignBytes, 0);
-			foreignBytes[Magic.Length] = DpapiCredentialsProtector.ContainerVersion;
-			for (var i = 0; i < 32; i++)
-			{
-				foreignBytes[Magic.Length + 1 + i] = (byte)(i * 7 + 13);
-			}
+			var foreignBytes = CreateContainer(DpapiCredentialsProtector.ContainerVersion, 32);
 
 			File.WriteAllBytes(CredentialsFilePath, foreignBytes);
 
@@ -130,13 +170,7 @@ namespace CatCoreTests
 				return; // DPAPI is only available on Windows; the CI test job for CatCore runs on Windows.
 			}
 
-			var futureBytes = new byte[Magic.Length + 1 + 8];
-			Encoding.ASCII.GetBytes("CCRED").CopyTo(futureBytes, 0);
-			futureBytes[Magic.Length] = 99; // A container version this build does not know.
-			for (var i = 0; i < 8; i++)
-			{
-				futureBytes[Magic.Length + 1 + i] = (byte)(i + 1);
-			}
+			var futureBytes = CreateContainer(99, 8); // A container version this build does not know.
 
 			File.WriteAllBytes(CredentialsFilePath, futureBytes);
 
@@ -146,6 +180,46 @@ namespace CatCoreTests
 
 			// A file from a future version must be preserved untouched as well.
 			File.ReadAllBytes(CredentialsFilePath).Should().Equal(futureBytes);
+		}
+
+		[Theory]
+		[InlineData((byte)1)] // supported version written on Windows under another account/machine
+		[InlineData((byte)99)] // container version from a newer CatCore
+		public void PlaintextProtectorRecognizesContainerFramingAndPreservesFile(byte version)
+		{
+			// Platform-independent: simulates a CCRED container being loaded where only the plaintext
+			// protector is available (non-Windows self-hosting), including on Windows.
+			var foreignBytes = CreateContainer(version, 16);
+			File.WriteAllBytes(CredentialsFilePath, foreignBytes);
+
+			var provider = CreateProvider(new PlaintextCredentialsProtector());
+
+			// The session starts with empty credentials...
+			provider.Current.AccessToken.Should().BeNull();
+			provider.Current.RefreshToken.Should().BeNull();
+
+			// ...but the container must be preserved untouched instead of being overwritten with empty JSON.
+			File.ReadAllBytes(CredentialsFilePath).Should().Equal(foreignBytes);
+		}
+
+		[Fact]
+		public void PlaintextProtectorReturnsForeignOrCorruptForSupportedContainer()
+		{
+			var protector = new PlaintextCredentialsProtector();
+			protector.TryUnprotect(CreateContainer(CredentialsContainer.CurrentVersion, 8), out var plaintext)
+				.Should().Be(CredentialsUnprotectStatus.ForeignOrCorruptContainer);
+			plaintext.Should().BeNull();
+
+			protector.TryUnprotect(CreateContainer(99, 8), out plaintext)
+				.Should().Be(CredentialsUnprotectStatus.UnknownContainerVersion);
+			plaintext.Should().BeNull();
+
+			// A truncated container header is still recognized as container framing rather than plaintext.
+			var truncated = new byte[CredentialsContainer.Magic.Length];
+			Buffer.BlockCopy(CredentialsContainer.Magic, 0, truncated, 0, CredentialsContainer.Magic.Length);
+			protector.TryUnprotect(truncated, out plaintext)
+				.Should().Be(CredentialsUnprotectStatus.ForeignOrCorruptContainer);
+			plaintext.Should().BeNull();
 		}
 
 		[Fact]
@@ -227,6 +301,77 @@ namespace CatCoreTests
 			updated.RefreshToken.Should().Be("dummy-refresh-token-6");
 		}
 
+		[Fact]
+		public void FailedPersistenceLeavesPendingFlagAndCanBeRetried()
+		{
+			var protector = new FlakyCredentialsProtector();
+			var provider = CreateProvider(protector);
+
+			// The write of the newly rotated credentials fails (for example the disk is temporarily full).
+			protector.FailNextProtect();
+			provider.TryUpdate(new TestCredentials("dummy-access-token-7", "dummy-refresh-token-7")).Should().BeFalse();
+
+			// The new credentials remain in memory, are flagged as not persisted, and the old file is intact.
+			provider.Current.AccessToken.Should().Be("dummy-access-token-7");
+			provider.HasPendingCredentials.Should().BeTrue();
+			ReadStoredCredentials(protector)!.AccessToken.Should().BeNull();
+
+			// An equal update while persistence is still failing must not falsely report success.
+			protector.FailNextProtect();
+			provider.TryUpdate(new TestCredentials("dummy-access-token-7", "dummy-refresh-token-7")).Should().BeFalse();
+			provider.HasPendingCredentials.Should().BeTrue();
+
+			// The retry helper persists the current in-memory credentials and clears the pending flag.
+			provider.TryPersistPending().Should().BeTrue();
+			provider.HasPendingCredentials.Should().BeFalse();
+
+			// Calling the retry helper with nothing pending is a successful no-op.
+			provider.TryPersistPending().Should().BeTrue();
+
+			// A fresh provider now loads the retried credentials from disk.
+			var reloaded = CreateProvider(new FlakyCredentialsProtector());
+			reloaded.Current.AccessToken.Should().Be("dummy-access-token-7");
+			reloaded.Current.RefreshToken.Should().Be("dummy-refresh-token-7");
+			Directory.GetFiles(_dataPath, "*.tmp-*").Should().BeEmpty();
+		}
+
+		[Fact]
+		public void EqualUpdateWhilePersistencePendingPersistsOrFailsInsteadOfFalseSuccess()
+		{
+			var protector = new FlakyCredentialsProtector();
+			var provider = CreateProvider(protector);
+
+			protector.FailNextProtect();
+			provider.TryUpdate(new TestCredentials("dummy-access-token-8", "dummy-refresh-token-8")).Should().BeFalse();
+			provider.HasPendingCredentials.Should().BeTrue();
+
+			// Equal credentials while a write is pending trigger a real write attempt and report its outcome.
+			provider.TryUpdate(new TestCredentials("dummy-access-token-8", "dummy-refresh-token-8")).Should().BeTrue();
+			provider.HasPendingCredentials.Should().BeFalse();
+			ReadStoredCredentials(protector)!.AccessToken.Should().Be("dummy-access-token-8");
+		}
+
+		[Fact]
+		public void UnixCredentialsFileIsRestrictedToOwnerOnWriteAndLoad()
+		{
+			if (IsWindows)
+			{
+				return; // chmod-based hardening only applies on Unix-like platforms.
+			}
+
+			// Fresh write: the new credentials file must be owner read/write only (0600).
+			var provider = CreateProvider(new PlaintextCredentialsProtector());
+			provider.TryUpdate(new TestCredentials("unix-access-token", "unix-refresh-token")).Should().BeTrue();
+			GetUnixPermissions(CredentialsFilePath).Should().Be("600");
+
+			// Simulate a file created earlier with a permissive umask; loading must harden it.
+			UnixChmod(CredentialsFilePath, 0x1B4 /* 0644 octal */).Should().Be(0);
+			GetUnixPermissions(CredentialsFilePath).Should().Be("644");
+
+			CreateProvider(new PlaintextCredentialsProtector());
+			GetUnixPermissions(CredentialsFilePath).Should().Be("600");
+		}
+
 		public void Dispose()
 		{
 			try
@@ -256,6 +401,51 @@ namespace CatCoreTests
 			{
 				plaintext = null;
 				return CredentialsUnprotectStatus.NotCredentialsContainer;
+			}
+		}
+
+		/// <summary>
+		/// Plaintext-payload container protector that can be told to fail the next protect operation once,
+		/// simulating a transient disk/persistence failure without depending on platform encryption.
+		/// </summary>
+		private sealed class FlakyCredentialsProtector : ICredentialsProtector
+		{
+			private bool _failNextProtect;
+
+			public bool EncryptsAtRest => true;
+
+			public void FailNextProtect() => _failNextProtect = true;
+
+			public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes)
+			{
+				if (_failNextProtect)
+				{
+					_failNextProtect = false;
+					protectedBytes = null;
+					return CredentialsProtectStatus.Failure;
+				}
+
+				var container = new byte[CredentialsContainer.HeaderLength + plaintext.Length];
+				Buffer.BlockCopy(CredentialsContainer.Magic, 0, container, 0, CredentialsContainer.Magic.Length);
+				container[CredentialsContainer.Magic.Length] = CredentialsContainer.CurrentVersion;
+				Buffer.BlockCopy(plaintext, 0, container, CredentialsContainer.HeaderLength, plaintext.Length);
+				protectedBytes = container;
+				return CredentialsProtectStatus.Success;
+			}
+
+			public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext)
+			{
+				plaintext = null;
+				var identification = CredentialsContainer.Identify(protectedBytes);
+				if (identification != CredentialsUnprotectStatus.Success)
+				{
+					return identification;
+				}
+
+				var payload = new byte[protectedBytes.Length - CredentialsContainer.HeaderLength];
+				Buffer.BlockCopy(protectedBytes, CredentialsContainer.HeaderLength, payload, 0, payload.Length);
+				plaintext = payload;
+				return CredentialsUnprotectStatus.Success;
 			}
 		}
 
@@ -329,6 +519,10 @@ namespace CatCoreTests
 
 		public TestCredentials Current => Credentials;
 
+		public bool HasPendingCredentials => HasPendingPersistence;
+
 		public bool TryUpdate(TestCredentials credentials) => UpdateCredentials(credentials);
+
+		public bool TryPersistPending() => TryPersistPendingCredentials();
 	}
 }
