@@ -412,9 +412,27 @@ namespace CatCore.Services.Twitch
 
 		private void ScheduleForcedRefresh(TimeSpan? delayOverride = null)
 		{
+			ScheduleForcedRefreshCore(delayOverride, expectedOwner: null, isPendingDeviceRecheck: false);
+		}
+
+		private void SchedulePendingDeviceRecheck(CancellationTokenSource expectedOwner)
+		{
+			ScheduleForcedRefreshCore(PENDING_DEVICE_RECHECK_DELAY, expectedOwner, isPendingDeviceRecheck: true);
+		}
+
+		private void ScheduleForcedRefreshCore(TimeSpan? delayOverride, CancellationTokenSource? expectedOwner, bool isPendingDeviceRecheck)
+		{
 			if (string.IsNullOrWhiteSpace(Credentials.RefreshToken) || Credentials.ValidUntil == null)
 			{
-				CancelForcedRefresh();
+				if (expectedOwner == null)
+				{
+					CancelForcedRefresh();
+				}
+				else
+				{
+					CancelForcedRefreshIfCurrent(expectedOwner);
+				}
+
 				return;
 			}
 
@@ -428,10 +446,16 @@ namespace CatCore.Services.Twitch
 			CancellationTokenSource cancellationTokenSource;
 			lock (_forcedRefreshStateLock)
 			{
+				if (expectedOwner != null && !ReferenceEquals(_forcedRefreshCancellationTokenSource, expectedOwner))
+				{
+					// A newer schedule replaced the task that requested this recheck.
+					return;
+				}
+
 				previousCancellationTokenSource = _forcedRefreshCancellationTokenSource;
 				cancellationTokenSource = new CancellationTokenSource();
 				_forcedRefreshCancellationTokenSource = cancellationTokenSource;
-				_forcedRefreshTask = Task.Run(() => RunForcedRefreshSchedule(delay, cancellationTokenSource));
+				_forcedRefreshTask = Task.Run(() => RunForcedRefreshSchedule(delay, cancellationTokenSource, isPendingDeviceRecheck));
 				_ = _forcedRefreshTask.ContinueWith(t =>
 				{
 					if (t.IsFaulted && t.Exception != null)
@@ -443,7 +467,14 @@ namespace CatCore.Services.Twitch
 
 			previousCancellationTokenSource?.Cancel();
 
-			_logger.Information("Scheduled forced Twitch token refresh in {Delay}", delay.ToString("g"));
+			if (isPendingDeviceRecheck)
+			{
+				_logger.Debug("Scheduled pending-device Twitch auth recheck in {Delay}", delay.ToString("g"));
+			}
+			else
+			{
+				_logger.Information("Scheduled forced Twitch token refresh in {Delay}", delay.ToString("g"));
+			}
 		}
 
 		private void CancelForcedRefresh()
@@ -484,7 +515,7 @@ namespace CatCore.Services.Twitch
 			// Do not dispose here: the task may still be reading IsCancellationRequested on exit.
 		}
 
-		private async Task RunForcedRefreshSchedule(TimeSpan delay, CancellationTokenSource cancellationTokenSource)
+		private async Task RunForcedRefreshSchedule(TimeSpan delay, CancellationTokenSource cancellationTokenSource, bool isPendingDeviceRecheck)
 		{
 			var cancellationToken = cancellationTokenSource.Token;
 			try
@@ -492,6 +523,14 @@ namespace CatCore.Services.Twitch
 				if (delay > TimeSpan.Zero)
 				{
 					await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+				}
+
+				if (isPendingDeviceRecheck && FetchRawPendingDeviceAuthorization() != null)
+				{
+					// The device poller still owns the authorization flow; recheck quietly.
+					_logger.Verbose("Local device authorization is still pending; skipping scheduled Twitch token recovery and rechecking in {Delay}", PENDING_DEVICE_RECHECK_DELAY.ToString("g"));
+					SchedulePendingDeviceRecheck(cancellationTokenSource);
+					return;
 				}
 
 				_logger.Information("Running scheduled Twitch token refresh");
@@ -510,7 +549,7 @@ namespace CatCore.Services.Twitch
 					// credentials; do not validate or refresh the previous token pair meanwhile,
 					// but keep a lightweight recheck scheduled in case the device flow fails.
 					_logger.Verbose("Skipping scheduled Twitch token recovery because a local device authorization is pending; rechecking in {Delay}", PENDING_DEVICE_RECHECK_DELAY.ToString("g"));
-					ScheduleForcedRefresh(PENDING_DEVICE_RECHECK_DELAY);
+					SchedulePendingDeviceRecheck(cancellationTokenSource);
 					return;
 				}
 
@@ -561,12 +600,16 @@ namespace CatCore.Services.Twitch
 			return HasTokens && loggedInUserInfo == null && !_scopeMismatchDetected && Status != AuthenticationStatus.Unauthorized && string.IsNullOrWhiteSpace(LocalAuthorizationError);
 		}
 
-		private TwitchAuthStateSnapshot CreateCachedStateSnapshot()
+		private ValidationResponse? GetVisibleCachedUser()
 		{
 			var sessionRejected = _scopeMismatchDetected || Status == AuthenticationStatus.Unauthorized;
-			var cachedUser = sessionRejected ? null : FetchLoggedInUserInfo();
-			return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, cachedUser, FetchRawPendingDeviceAuthorization(), LocalAuthorizationError,
-				!sessionRejected && IsValidationPending(cachedUser));
+			return sessionRejected ? null : FetchLoggedInUserInfo();
+		}
+
+		private TwitchAuthStateSnapshot CreateCachedStateSnapshot()
+		{
+			var cachedUser = GetVisibleCachedUser();
+			return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, cachedUser, FetchRawPendingDeviceAuthorization(), LocalAuthorizationError, IsValidationPending(cachedUser));
 		}
 
 		public async Task<TwitchAuthStateSnapshot> FetchStateSnapshot()
@@ -588,7 +631,7 @@ namespace CatCore.Services.Twitch
 				{
 					// Do not validate or refresh the old token pair while a device login is pending:
 					// the portal polls the state endpoint every few seconds.
-					loggedInUserInfo = FetchLoggedInUserInfo();
+					loggedInUserInfo = GetVisibleCachedUser();
 				}
 				else
 				{

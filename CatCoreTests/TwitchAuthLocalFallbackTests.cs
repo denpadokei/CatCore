@@ -1970,7 +1970,12 @@ namespace CatCoreTests
 			var missingScopes = RequiredScopes.Where(scope => !string.Equals(scope, "chat:read", StringComparison.Ordinal)).ToArray();
 			var handler = new StubHttpMessageHandler((request, _) =>
 			{
-				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				if (request.RequestUri!.AbsolutePath.EndsWith("/device", StringComparison.Ordinal))
+				{
+					return JsonResponse(DeviceAuthorizationJson(expiresIn: 900, interval: 60));
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
 				{
 					validateCalls++;
 					return validateCalls == 1
@@ -2017,6 +2022,16 @@ namespace CatCoreTests
 			{
 				updateLocker.Release();
 			}
+
+			// The pending-device branch of the full snapshot must apply the same muted visibility.
+			var deviceLoginUrl = await authService.GetLoginUrl("https://localhost/callback");
+			deviceLoginUrl.Should().Be(DEVICE_VERIFICATION_URI);
+			authService.PendingDeviceAuthorization.Should().NotBeNull();
+
+			var pendingSnapshot = await authService.FetchStateSnapshot();
+			pendingSnapshot.PendingDeviceAuthorization.Should().NotBeNull();
+			pendingSnapshot.LoggedInUser.Should().BeNull();
+			pendingSnapshot.ValidationPending.Should().BeFalse();
 		}
 
 		[Fact]
