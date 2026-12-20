@@ -10,6 +10,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using CatCore;
+using CatCore.Models.Api.Requests;
 using CatCore.Models.Api.Responses;
 using CatCore.Models.Config;
 using CatCore.Models.Credentials;
@@ -62,6 +63,7 @@ namespace CatCoreTests
 		};
 
 		private readonly string _dataPath = Path.Combine(Path.GetTempPath(), "CatCoreTests-" + Guid.NewGuid().ToString("N"));
+		private readonly List<TwitchAuthService> _createdAuthServices = new();
 
 		[Fact]
 		public void StateDtoExposesTheLocalAuthorizationContractUsedByThePortal()
@@ -76,6 +78,25 @@ namespace CatCoreTests
 			root.GetProperty("LocalAuthorizationUserCode").GetString().Should().Be("ABCD1234");
 			root.GetProperty("LocalAuthorizationVerificationUri").GetString().Should().Be(DEVICE_VERIFICATION_URI);
 			root.TryGetProperty("LocalAuthorizationExpiresAt", out _).Should().BeTrue();
+			root.GetProperty("ChannelDataAvailable").GetBoolean().Should().BeTrue();
+		}
+
+		[Fact]
+		public void StateDtosRoundTripChannelDataAvailable()
+		{
+			var unavailableDto = new TwitchStateResponseDto(false, null, null, new TwitchConfig(), channelDataAvailable: false);
+			using (var document = JsonDocument.Parse(JsonSerializer.Serialize(unavailableDto)))
+			{
+				document.RootElement.GetProperty("ChannelDataAvailable").GetBoolean().Should().BeFalse();
+			}
+
+			var request = JsonSerializer.Deserialize<TwitchStateRequestDto>(
+				"{\"SelfEnabled\":true,\"AdditionalChannelsData\":{},\"ParseBttvEmotes\":false,\"ParseFfzEmotes\":false,\"ParseTwitchEmotes\":false,\"ParseCheermotes\":false,\"ChannelDataAvailable\":false}");
+			request.ChannelDataAvailable.Should().BeFalse();
+
+			var legacyRequest = JsonSerializer.Deserialize<TwitchStateRequestDto>(
+				"{\"SelfEnabled\":false,\"AdditionalChannelsData\":{},\"ParseBttvEmotes\":false,\"ParseFfzEmotes\":false,\"ParseTwitchEmotes\":false,\"ParseCheermotes\":false}");
+			legacyRequest.ChannelDataAvailable.Should().BeNull();
 		}
 
 		[Fact]
@@ -338,6 +359,7 @@ namespace CatCoreTests
 			var revoked = await authService.RevokeTokens();
 
 			revoked.Should().BeTrue();
+			authService.Status.Should().Be(AuthenticationStatus.Unauthorized);
 
 			var revokeRequest = handler.Requests.Single(request => request.RequestUri!.AbsolutePath.EndsWith("/revoke", StringComparison.Ordinal));
 			revokeRequest.RequestUri!.Query.Should().BeEmpty();
@@ -882,6 +904,7 @@ namespace CatCoreTests
 			revoked.Should().BeFalse();
 			authService.HasTokens.Should().BeFalse();
 			authService.AccessToken.Should().BeNull();
+			authService.Status.Should().Be(AuthenticationStatus.Unauthorized);
 
 			var storedCredentials = LoadStoredCredentials();
 			storedCredentials.AccessToken.Should().BeNull();
@@ -1025,7 +1048,9 @@ namespace CatCoreTests
 			authService.AuthorizationUrl("https://localhost/callback");
 			authService.LocalAuthorizationError.Should().BeNull();
 
-			authService.ReportAuthorizationError("Twitch did not authorize the login: access_denied");
+			var errorAuthorizationUrl = authService.AuthorizationUrl("https://localhost/callback");
+			var errorState = ExtractState(errorAuthorizationUrl);
+			authService.ReportAuthorizationErrorForPendingState(errorState, "Twitch did not authorize the login: access_denied").Should().BeTrue();
 			authService.LocalAuthorizationError.Should().Contain("access_denied");
 
 			await authService.RevokeTokens();
@@ -1283,7 +1308,7 @@ namespace CatCoreTests
 
 				if (request.RequestUri!.AbsolutePath.EndsWith("/device", StringComparison.Ordinal))
 				{
-					return JsonResponse(DeviceAuthorizationJson(expiresIn: 2, interval: 10));
+					return JsonResponse(DeviceAuthorizationJson(expiresIn: 1, interval: 10));
 				}
 
 				return new HttpResponseMessage(HttpStatusCode.OK);
@@ -1295,14 +1320,97 @@ namespace CatCoreTests
 				var loginUrl = await authService.GetLoginUrl("https://localhost/callback");
 				loginUrl.Should().Be(DEVICE_VERIFICATION_URI);
 
-				await Task.Delay(2300);
+				// Poll briefly instead of sleeping a fixed duration so the check is robust on slow
+				// runners. The raw pending entry stays visible until the poller finalizes expiry.
+				var timeout = DateTimeOffset.Now.AddSeconds(8);
 				var snapshot = await authService.FetchStateSnapshot();
+				while ((snapshot.PendingDeviceAuthorization != null || string.IsNullOrWhiteSpace(snapshot.LocalAuthorizationError))
+				       && DateTimeOffset.Now < timeout)
+				{
+					await Task.Delay(50);
+					snapshot = await authService.FetchStateSnapshot();
+				}
 
 				snapshot.PendingDeviceAuthorization.Should().BeNull();
 				snapshot.LocalAuthorizationError.Should().NotBeNullOrWhiteSpace();
+				authService.PendingDeviceAuthorization.Should().BeNull();
+				authService.LocalAuthorizationError.Should().NotBeNullOrWhiteSpace();
 			}
 			finally
 			{
+				await authService.RevokeTokens();
+			}
+		}
+
+		[Fact]
+		public async Task PreExpiryInFlightAuthorizedDevicePollStillSucceedsAfterExpiry()
+		{
+			using var tokenPollStarted = new ManualResetEventSlim(false);
+			using var releaseTokenPoll = new ManualResetEventSlim(false);
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					throw new HttpRequestException("The CatCore auth back-end is down");
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/device", StringComparison.Ordinal))
+				{
+					return JsonResponse(DeviceAuthorizationJson(expiresIn: 3, interval: 1));
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					tokenPollStarted.Set();
+					releaseTokenPoll.Wait(TimeSpan.FromSeconds(10));
+					return JsonResponse(TokenJson("device-access", "device-refresh"));
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return JsonResponse(ValidationJson());
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			try
+			{
+				var loginUrl = await authService.GetLoginUrl("https://localhost/callback");
+				loginUrl.Should().Be(DEVICE_VERIFICATION_URI);
+				var pending = authService.PendingDeviceAuthorization;
+				pending.Should().NotBeNull();
+				var expiresAt = pending!.Value.ExpiresAt;
+
+				tokenPollStarted.Wait(TimeSpan.FromSeconds(10)).Should().BeTrue("the poll should start before the device code expires");
+
+				var waitAfterExpiry = expiresAt - DateTimeOffset.Now + TimeSpan.FromMilliseconds(250);
+				if (waitAfterExpiry > TimeSpan.Zero)
+				{
+					await Task.Delay(waitAfterExpiry);
+				}
+
+				// The pure getter reports expiry without writing an error while the poll is in flight.
+				authService.PendingDeviceAuthorization.Should().BeNull();
+				authService.LocalAuthorizationError.Should().BeNull();
+
+				releaseTokenPoll.Set();
+
+				var timeout = DateTimeOffset.Now.AddSeconds(8);
+				while (authService.FetchLoggedInUserInfo() == null && DateTimeOffset.Now < timeout)
+				{
+					await Task.Delay(50);
+				}
+
+				authService.AccessToken.Should().Be("device-access");
+				authService.FetchLoggedInUserInfo().Should().NotBeNull();
+				authService.PendingDeviceAuthorization.Should().BeNull();
+				authService.LocalAuthorizationError.Should().BeNull();
+			}
+			finally
+			{
+				releaseTokenPoll.Set();
 				await authService.RevokeTokens();
 			}
 		}
@@ -1389,6 +1497,13 @@ namespace CatCoreTests
 			loggedInUser.Should().NotBeNull();
 			authService.AccessToken.Should().Be("near-expiry-access");
 			authService.Status.Should().NotBe(AuthenticationStatus.Unauthorized);
+			authService.TokenIsValid.Should().BeFalse();
+			authService.TokenIsUsable.Should().BeTrue();
+
+			var snapshot = await authService.FetchStateSnapshot();
+			snapshot.TokenIsValid.Should().BeFalse();
+			snapshot.TokenIsUsable.Should().BeTrue();
+			snapshot.LoggedInUser.Should().NotBeNull();
 		}
 
 		[Fact]
@@ -1505,11 +1620,13 @@ namespace CatCoreTests
 				File.Delete(_dataPath);
 				Directory.CreateDirectory(_dataPath);
 
-				var recoveredUser = await authService.FetchLoggedInUserInfoWithRefresh();
-				recoveredUser.Should().NotBeNull();
-				recoveredUser!.Value.LoginName.Should().Be("tester");
+				// RefreshTokens retries pending persistence first and promotes the retained validated
+				// user back to Authenticated once the credentials are on disk.
+				var retried = await authService.RefreshTokens();
+				retried.Should().BeTrue();
 				authService.Status.Should().Be(AuthenticationStatus.Authenticated);
 				authService.FetchLoggedInUserInfo().Should().NotBeNull();
+				authService.FetchLoggedInUserInfo()!.Value.LoginName.Should().Be("tester");
 
 				var storedCredentials = LoadStoredCredentials();
 				storedCredentials.AccessToken.Should().Be("backend-access");
@@ -1524,6 +1641,133 @@ namespace CatCoreTests
 			}
 		}
 
+		[Fact]
+		public async Task LoginValidationTransientFailureRecoversViaShortRetry()
+		{
+			var validateCalls = 0;
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					return JsonResponse(TokenJson("login-access", "login-refresh"));
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					validateCalls++;
+					return validateCalls == 1
+						? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+						: JsonResponse(ValidationJson());
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var authorizationUrl = authService.AuthorizationUrl("https://localhost/callback");
+			var state = ExtractState(authorizationUrl);
+
+			var redirectUri = await authService.GetTokensByAuthorizationCode("code-1", "https://localhost/callback", state);
+			redirectUri.Should().BeNull();
+
+			authService.AccessToken.Should().Be("login-access");
+			authService.FetchLoggedInUserInfo().Should().BeNull();
+			authService.Status.Should().NotBe(AuthenticationStatus.Authenticated);
+
+			var timeout = DateTimeOffset.Now.AddSeconds(10);
+			while ((authService.FetchLoggedInUserInfo() == null || authService.Status != AuthenticationStatus.Authenticated)
+			       && DateTimeOffset.Now < timeout)
+			{
+				await Task.Delay(100);
+			}
+
+			authService.FetchLoggedInUserInfo().Should().NotBeNull();
+			authService.Status.Should().Be(AuthenticationStatus.Authenticated);
+			validateCalls.Should().BeGreaterOrEqualTo(2);
+		}
+
+		[Fact]
+		public async Task LoginCompletionResetsStaleUnauthorizedStatusBeforeValidation()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.AuthBackend);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					if (request.RequestUri!.AbsolutePath.EndsWith("/refresh", StringComparison.Ordinal))
+					{
+						return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+					}
+
+					return JsonResponse(TokenJson("login-access", "login-refresh"));
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var firstRefresh = await authService.RefreshTokens(force: true);
+			firstRefresh.Should().BeFalse();
+			authService.Status.Should().Be(AuthenticationStatus.Unauthorized);
+
+			var authorizationUrl = authService.AuthorizationUrl("https://localhost/callback");
+			var state = ExtractState(authorizationUrl);
+
+			await authService.GetTokensByAuthorizationCode("code-1", "https://localhost/callback", state);
+
+			authService.AccessToken.Should().Be("login-access");
+			authService.Status.Should().Be(AuthenticationStatus.Initializing);
+			authService.FetchLoggedInUserInfo().Should().BeNull();
+		}
+
+		[Fact]
+		public async Task BackendRefreshTransportRetryThenPermanentStatusDoesNotMarkReauthorizationRequired()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.AuthBackend);
+
+			var backendRefreshAttempts = 0;
+			var localTokenAttempts = 0;
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (IsAuthBackendRequest(request))
+				{
+					backendRefreshAttempts++;
+					if (backendRefreshAttempts == 1)
+					{
+						throw new HttpRequestException("connection reset after the refresh request was sent");
+					}
+
+					return JsonResponse("{\"status\":400,\"message\":\"invalid_grant\"}", HttpStatusCode.BadRequest);
+				}
+
+				if (request.RequestUri!.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					localTokenAttempts++;
+					return JsonResponse("{\"status\":400,\"message\":\"invalid client\"}", HttpStatusCode.BadRequest);
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler);
+
+			var refreshed = await authService.RefreshTokens(force: true);
+
+			refreshed.Should().BeFalse();
+			backendRefreshAttempts.Should().Be(2);
+			localTokenAttempts.Should().Be(1);
+			authService.Status.Should().NotBe(AuthenticationStatus.Unauthorized);
+			authService.HasTokens.Should().BeTrue();
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.RefreshToken.Should().Be("old-refresh");
+		}
+
 		private static string ExtractState(string authorizationUrl)
 		{
 			var match = Regex.Match(authorizationUrl, "[?&]state=([0-9a-f]+)");
@@ -1534,13 +1778,15 @@ namespace CatCoreTests
 		private TwitchAuthService CreateAuthService(StubHttpMessageHandler handler, string? authServerUri = "https://catcore.test/auth/")
 		{
 			Directory.CreateDirectory(_dataPath);
-			return new TwitchAuthService(
+			var authService = new TwitchAuthService(
 				new LoggerConfiguration().CreateLogger(),
 				new TestKittenPathProvider(_dataPath),
 				new TestConstants(authServerUri),
 				new Version(2, 0, 0),
 				handler,
 				new PlaintextCredentialsProtector());
+			_createdAuthServices.Add(authService);
+			return authService;
 		}
 
 		private void SeedCredentials(string accessToken, string refreshToken, DateTimeOffset validUntil, string? tokenSource)
@@ -1609,6 +1855,18 @@ namespace CatCoreTests
 
 		public void Dispose()
 		{
+			foreach (var authService in _createdAuthServices)
+			{
+				try
+				{
+					authService.CancelScheduledOperationsForTests();
+				}
+				catch (ObjectDisposedException)
+				{
+					// Best effort test cleanup only.
+				}
+			}
+
 			try
 			{
 				if (Directory.Exists(_dataPath))

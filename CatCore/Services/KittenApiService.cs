@@ -238,10 +238,11 @@ namespace CatCore.Services
 					var userInfos = loggedInUserInfo != null
 						? await _twitchChannelManagementService.GetAllChannelsEnriched().ConfigureAwait(false)
 						: null;
+					var channelDataAvailable = loggedInUserInfo != null && userInfos != null && userInfos.Count > 0;
 
 					await JsonSerializer
-						.SerializeAsync(response.OutputStream, new TwitchStateResponseDto(authState.TokenIsValid && loggedInUserInfo != null, loggedInUserInfo, userInfos, _settingsService.Config.TwitchConfig,
-							authState.PendingDeviceAuthorization, authState.LocalAuthorizationError))
+						.SerializeAsync(response.OutputStream, new TwitchStateResponseDto(authState.TokenIsUsable && loggedInUserInfo != null, loggedInUserInfo, userInfos, _settingsService.Config.TwitchConfig,
+							authState.PendingDeviceAuthorization, authState.LocalAuthorizationError, channelDataAvailable))
 						.ConfigureAwait(false);
 
 					return true;
@@ -252,10 +253,12 @@ namespace CatCore.Services
 					}
 
 					var twitchStateRequestDto = await JsonSerializer.DeserializeAsync<TwitchStateRequestDto>(request.InputStream).ConfigureAwait(false);
+					var postAuthState = await _twitchAuthService.FetchStateSnapshot().ConfigureAwait(false);
 					using (_settingsService.ChangeTransaction())
 					{
 						var twitchConfig = _settingsService.Config.TwitchConfig;
-						if (_twitchAuthService.TokenIsValid)
+						if (postAuthState.TokenIsUsable && postAuthState.LoggedInUser != null && postAuthState.PendingDeviceAuthorization == null
+						    && twitchStateRequestDto.ChannelDataAvailable != false)
 						{
 							_twitchChannelManagementService.UpdateChannels(twitchStateRequestDto.SelfEnabled, twitchStateRequestDto.AdditionalChannelsData);
 						}

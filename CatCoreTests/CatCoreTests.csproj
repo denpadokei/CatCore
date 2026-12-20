@@ -24,6 +24,7 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\CatCore\CatCore.csproj" />
+		<ProjectReference Include="..\CatCore.Azure\CatCore.Azure.csproj" />
 	</ItemGroup>
 
 	<ItemGroup>

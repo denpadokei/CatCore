@@ -172,7 +172,7 @@ namespace CatCore.Services
 
 				var fileBytes = File.ReadAllBytes(_credentialsFilePath);
 
-				switch (_credentialsProtector.TryUnprotect(fileBytes, out var jsonBytes))
+				switch (_credentialsProtector.TryUnprotect(fileBytes, out var jsonBytes, out var unprotectException))
 				{
 					case CredentialsUnprotectStatus.Success:
 					{
@@ -193,7 +193,8 @@ namespace CatCore.Services
 
 					case CredentialsUnprotectStatus.ForeignOrCorruptContainer:
 					{
-						_logger.Error(
+						LogError(
+							unprotectException,
 							"The stored credentials for service {ServiceType} at {CredentialsFilePath} look like a CatCore credentials container but could not be unprotected, "
 							+ "most likely because they were written under a different Windows account or on a different machine, or because they were written with a protection facility "
 							+ "not available on this platform; the file was left untouched and a new login will be required", ServiceType, _credentialsFilePath);
@@ -260,19 +261,21 @@ namespace CatCore.Services
 				return;
 			}
 
-			if (_credentialsProtector.TryProtect(legacyFileBytes, out var protectedBytes) != CredentialsProtectStatus.Success || protectedBytes == null)
+			if (_credentialsProtector.TryProtect(legacyFileBytes, out var protectedBytes, out var protectException) != CredentialsProtectStatus.Success || protectedBytes == null)
 			{
-				_logger.Error(
+				LogError(
+					protectException,
 					"Failed to protect the legacy plaintext credentials for service {ServiceType}; the plaintext file was left untouched and the migration will be retried on the next start",
 					ServiceType);
 				return;
 			}
 
-			if (_credentialsProtector.TryUnprotect(protectedBytes, out var roundtripBytes) != CredentialsUnprotectStatus.Success
+			if (_credentialsProtector.TryUnprotect(protectedBytes, out var roundtripBytes, out var unprotectException) != CredentialsUnprotectStatus.Success
 				|| roundtripBytes == null
 				|| !BytesEqual(roundtripBytes, legacyFileBytes))
 			{
-				_logger.Error(
+				LogError(
+					unprotectException,
 					"The protected container for the legacy credentials of service {ServiceType} could not be verified; the plaintext file was left untouched and the migration will be retried on the next start",
 					ServiceType);
 				return;
@@ -306,9 +309,11 @@ namespace CatCore.Services
 		private void WriteToDiskNoSafeGuards(T credentials)
 		{
 			var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(credentials, _jsonSerializerOptions);
-			if (_credentialsProtector.TryProtect(jsonBytes, out var protectedBytes) != CredentialsProtectStatus.Success || protectedBytes == null)
+			if (_credentialsProtector.TryProtect(jsonBytes, out var protectedBytes, out var protectException) != CredentialsProtectStatus.Success || protectedBytes == null)
 			{
-				throw new InvalidOperationException($"Failed to protect the credentials for service {ServiceType} before writing them to disk");
+				// Preserve the original protector exception as the inner exception so the store error logged by
+				// StoreCore still carries the root cause for operators.
+				throw new InvalidOperationException($"Failed to protect the credentials for service {ServiceType} before writing them to disk", protectException);
 			}
 
 			WriteProtectedBytesAtomically(protectedBytes);
@@ -387,6 +392,18 @@ namespace CatCore.Services
 			_logger.Warning(
 				"Failed to restrict the credentials file for service {ServiceType} at {CredentialsFilePath} to the current user: {Error}",
 				ServiceType, filePath, errorMessage);
+		}
+
+		private void LogError(Exception? exception, string messageTemplate, params object[] propertyValues)
+		{
+			if (exception == null)
+			{
+				_logger.Error(messageTemplate, propertyValues);
+			}
+			else
+			{
+				_logger.Error(exception, messageTemplate, propertyValues);
+			}
 		}
 
 		private static bool BytesEqual(byte[] left, byte[] right)

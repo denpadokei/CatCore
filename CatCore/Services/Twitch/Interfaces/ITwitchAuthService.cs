@@ -10,6 +10,7 @@ namespace CatCore.Services.Twitch.Interfaces
 		string? AccessToken { get; }
 		bool HasTokens { get; }
 		bool TokenIsValid { get; }
+		bool TokenIsUsable { get; }
 
 		AuthenticationStatus Status { get; }
 		event Action? OnCredentialsChanged;
@@ -33,7 +34,6 @@ namespace CatCore.Services.Twitch.Interfaces
 
 		string AuthorizationUrl(string redirectUrl);
 		Task<string?> GetLoginUrl(string redirectUrl);
-		void ReportAuthorizationError(string? message);
 		bool ReportAuthorizationErrorForPendingState(string? state, string? message);
 		Task<string?> GetTokensByAuthorizationCode(string authorizationCode, string redirectUrl, string? state);
 		Task<ValidationResponse?> ValidateAccessToken(TwitchCredentials credentials, bool resetDataOnFailure = true);
@@ -47,16 +47,23 @@ namespace CatCore.Services.Twitch.Interfaces
 	internal readonly struct TwitchAuthStateSnapshot
 	{
 		public bool TokenIsValid { get; }
+		public bool TokenIsUsable { get; }
 		public ValidationResponse? LoggedInUser { get; }
 		public TwitchDeviceAuthorizationInfo? PendingDeviceAuthorization { get; }
 		public string? LocalAuthorizationError { get; }
 
-		public TwitchAuthStateSnapshot(bool tokenIsValid, ValidationResponse? loggedInUser, TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization, string? localAuthorizationError)
+		public TwitchAuthStateSnapshot(bool tokenIsValid, bool tokenIsUsable, ValidationResponse? loggedInUser, TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization, string? localAuthorizationError)
 		{
 			TokenIsValid = tokenIsValid;
+			TokenIsUsable = tokenIsUsable;
 			LoggedInUser = loggedInUser;
 			PendingDeviceAuthorization = pendingDeviceAuthorization;
 			LocalAuthorizationError = localAuthorizationError;
+		}
+
+		public TwitchAuthStateSnapshot(bool tokenIsValid, ValidationResponse? loggedInUser, TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization, string? localAuthorizationError)
+			: this(tokenIsValid, tokenIsValid, loggedInUser, pendingDeviceAuthorization, localAuthorizationError)
+		{
 		}
 	}
 }

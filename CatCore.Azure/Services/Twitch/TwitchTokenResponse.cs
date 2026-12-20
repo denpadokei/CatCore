@@ -45,6 +45,12 @@ namespace CatCore.Azure.Services.Twitch
 				return HttpStatusCode.GatewayTimeout;
 			}
 
+			if (TwitchStatus == HttpStatusCode.GatewayTimeout)
+			{
+				// Preserve an explicit 504 instead of collapsing it into 502 via the generic 5xx branch.
+				return HttpStatusCode.GatewayTimeout;
+			}
+
 			if (TwitchStatus.HasValue && (int)TwitchStatus.Value >= 500)
 			{
 				return HttpStatusCode.BadGateway;

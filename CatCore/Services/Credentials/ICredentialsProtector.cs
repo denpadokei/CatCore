@@ -1,3 +1,5 @@
+using System;
+
 namespace CatCore.Services.Credentials
 {
 	/// <summary>
@@ -61,13 +63,18 @@ namespace CatCore.Services.Credentials
 		bool EncryptsAtRest { get; }
 
 		/// <summary>
-		/// Protects the given plaintext bytes so they can be written to disk.
+		/// Protects the given plaintext bytes so they can be written to disk. When the status is
+		/// <see cref="CredentialsProtectStatus.Failure"/>, <paramref name="failureException"/> carries the
+		/// original exception when one was thrown, for diagnostics.
 		/// </summary>
-		CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes);
+		CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes, out Exception? failureException);
 
 		/// <summary>
 		/// Tries to unprotect the given at-rest bytes previously produced by <see cref="TryProtect"/>.
+		/// When the bytes look like a container but cannot be unprotected (for example
+		/// <see cref="CredentialsUnprotectStatus.ForeignOrCorruptContainer"/>),
+		/// <paramref name="failureException"/> carries the original exception when one was thrown, for diagnostics.
 		/// </summary>
-		CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext);
+		CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext, out Exception? failureException);
 	}
 }

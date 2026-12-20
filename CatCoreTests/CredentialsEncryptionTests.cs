@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -11,6 +13,8 @@ using CatCore.Services.Credentials;
 using CatCore.Services.Interfaces;
 using FluentAssertions;
 using Serilog;
+using Serilog.Core;
+using Serilog.Events;
 using Xunit;
 
 namespace CatCoreTests
@@ -42,6 +46,12 @@ namespace CatCoreTests
 			return new TestCredentialsProvider(new LoggerConfiguration().CreateLogger(), new TestKittenPathProvider(_dataPath), protector);
 		}
 
+		private TestCredentialsProvider CreateProvider(ICredentialsProtector protector, ILogEventSink sink)
+		{
+			var logger = new LoggerConfiguration().WriteTo.Sink(sink).CreateLogger();
+			return new TestCredentialsProvider(logger, new TestKittenPathProvider(_dataPath), protector);
+		}
+
 		private static byte[] SerializeTestCredentials(TestCredentials credentials)
 		{
 			return JsonSerializer.SerializeToUtf8Bytes(credentials, new JsonSerializerOptions { WriteIndented = true });
@@ -50,7 +60,7 @@ namespace CatCoreTests
 		private TestCredentials? ReadStoredCredentials(ICredentialsProtector protector)
 		{
 			var fileBytes = File.ReadAllBytes(CredentialsFilePath);
-			protector.TryUnprotect(fileBytes, out var jsonBytes).Should().Be(CredentialsUnprotectStatus.Success);
+			protector.TryUnprotect(fileBytes, out var jsonBytes, out _).Should().Be(CredentialsUnprotectStatus.Success);
 			return JsonSerializer.Deserialize<TestCredentials>(jsonBytes!);
 		}
 
@@ -206,20 +216,38 @@ namespace CatCoreTests
 		public void PlaintextProtectorReturnsForeignOrCorruptForSupportedContainer()
 		{
 			var protector = new PlaintextCredentialsProtector();
-			protector.TryUnprotect(CreateContainer(CredentialsContainer.CurrentVersion, 8), out var plaintext)
+			protector.TryUnprotect(CreateContainer(CredentialsContainer.CurrentVersion, 8), out var plaintext, out var failureException)
 				.Should().Be(CredentialsUnprotectStatus.ForeignOrCorruptContainer);
 			plaintext.Should().BeNull();
+			failureException.Should().BeNull();
 
-			protector.TryUnprotect(CreateContainer(99, 8), out plaintext)
+			protector.TryUnprotect(CreateContainer(99, 8), out plaintext, out failureException)
 				.Should().Be(CredentialsUnprotectStatus.UnknownContainerVersion);
 			plaintext.Should().BeNull();
+			failureException.Should().BeNull();
 
 			// A truncated container header is still recognized as container framing rather than plaintext.
 			var truncated = new byte[CredentialsContainer.Magic.Length];
 			Buffer.BlockCopy(CredentialsContainer.Magic, 0, truncated, 0, CredentialsContainer.Magic.Length);
-			protector.TryUnprotect(truncated, out plaintext)
+			protector.TryUnprotect(truncated, out plaintext, out failureException)
 				.Should().Be(CredentialsUnprotectStatus.ForeignOrCorruptContainer);
 			plaintext.Should().BeNull();
+			failureException.Should().BeNull();
+		}
+
+		[Fact]
+		public void DpapiUnprotectReportsOriginalExceptionForCorruptContainer()
+		{
+			if (!IsWindows)
+			{
+				return; // DPAPI is only available on Windows.
+			}
+
+			var protector = new DpapiCredentialsProtector();
+			protector.TryUnprotect(CreateContainer(DpapiCredentialsProtector.ContainerVersion, 32), out var plaintext, out var failureException)
+				.Should().Be(CredentialsUnprotectStatus.ForeignOrCorruptContainer);
+			plaintext.Should().BeNull();
+			failureException.Should().NotBeNull();
 		}
 
 		[Fact]
@@ -400,6 +428,83 @@ namespace CatCoreTests
 			GetUnixPermissions(CredentialsFilePath).Should().Be("600");
 		}
 
+		[Fact]
+		public void StoreFailureLogsProtectionExceptionAsInnerException()
+		{
+			var originalException = new InvalidOperationException("distinguishing-protect-failure");
+			var protector = new FailingCredentialsProtector { ProtectFailureException = originalException };
+			var sink = new CapturingSink();
+			var provider = CreateProvider(protector, sink);
+
+			provider.TryUpdate(new TestCredentials("dummy-access-token-9", "dummy-refresh-token-9")).Should().BeFalse();
+
+			var storeError = sink.Events.Last(e => e.Level == LogEventLevel.Error && e.MessageTemplate.Text.Contains("store the config"));
+			storeError.Exception.Should().BeOfType<InvalidOperationException>();
+			storeError.Exception!.InnerException.Should().BeSameAs(originalException);
+			storeError.RenderMessage().Should().NotContain("dummy-access-token-9");
+		}
+
+		[Fact]
+		public void ForeignContainerLoadLogsOriginalUnprotectException()
+		{
+			var originalException = new InvalidOperationException("distinguishing-unprotect-failure");
+			var foreignBytes = CreateContainer(DpapiCredentialsProtector.ContainerVersion, 32);
+			File.WriteAllBytes(CredentialsFilePath, foreignBytes);
+			var protector = new FailingCredentialsProtector
+			{
+				UnprotectStatus = CredentialsUnprotectStatus.ForeignOrCorruptContainer,
+				UnprotectFailureException = originalException,
+			};
+			var sink = new CapturingSink();
+			var provider = CreateProvider(protector, sink);
+
+			provider.Current.AccessToken.Should().BeNull();
+			File.ReadAllBytes(CredentialsFilePath).Should().Equal(foreignBytes);
+
+			var errorEvent = sink.Events.Single(e => e.Exception != null);
+			errorEvent.Level.Should().Be(LogEventLevel.Error);
+			errorEvent.Exception.Should().BeSameAs(originalException);
+			errorEvent.RenderMessage().Should().Contain("could not be unprotected");
+		}
+
+		[Fact]
+		public void MigrationProtectFailureLogsOriginalException()
+		{
+			var originalException = new InvalidOperationException("distinguishing-migration-protect-failure");
+			var legacyBytes = SerializeTestCredentials(new TestCredentials("legacy-access-token-1", "legacy-refresh-token-1"));
+			File.WriteAllBytes(CredentialsFilePath, legacyBytes);
+			var protector = new FailingCredentialsProtector { ProtectFailureException = originalException };
+			var sink = new CapturingSink();
+			var provider = CreateProvider(protector, sink);
+
+			provider.Current.AccessToken.Should().Be("legacy-access-token-1");
+			File.ReadAllBytes(CredentialsFilePath).Should().Equal(legacyBytes);
+
+			var errorEvent = sink.Events.Single(e => e.Exception != null);
+			errorEvent.Level.Should().Be(LogEventLevel.Error);
+			errorEvent.Exception.Should().BeSameAs(originalException);
+			errorEvent.RenderMessage().Should().Contain("Failed to protect the legacy plaintext credentials").And.NotContain("legacy-access-token-1");
+		}
+
+		[Fact]
+		public void MigrationUnprotectFailureLogsOriginalException()
+		{
+			var originalException = new InvalidOperationException("distinguishing-migration-unprotect-failure");
+			var legacyBytes = SerializeTestCredentials(new TestCredentials("legacy-access-token-2", "legacy-refresh-token-2"));
+			File.WriteAllBytes(CredentialsFilePath, legacyBytes);
+			var protector = new RoundtripFailingProtector { UnprotectFailureException = originalException };
+			var sink = new CapturingSink();
+			var provider = CreateProvider(protector, sink);
+
+			provider.Current.AccessToken.Should().Be("legacy-access-token-2");
+			File.ReadAllBytes(CredentialsFilePath).Should().Equal(legacyBytes);
+
+			var errorEvent = sink.Events.Single(e => e.Exception != null);
+			errorEvent.Level.Should().Be(LogEventLevel.Error);
+			errorEvent.Exception.Should().BeSameAs(originalException);
+			errorEvent.RenderMessage().Should().Contain("could not be verified").And.NotContain("legacy-access-token-2");
+		}
+
 		public void Dispose()
 		{
 			try
@@ -417,18 +522,85 @@ namespace CatCoreTests
 
 		private sealed class FailingCredentialsProtector : ICredentialsProtector
 		{
+			public Exception? ProtectFailureException { get; set; }
+
+			public Exception? UnprotectFailureException { get; set; }
+
+			public CredentialsUnprotectStatus UnprotectStatus { get; set; } = CredentialsUnprotectStatus.NotCredentialsContainer;
+
 			public bool EncryptsAtRest => true;
 
-			public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes)
+			public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes, out Exception? failureException)
 			{
 				protectedBytes = null;
+				failureException = ProtectFailureException;
 				return CredentialsProtectStatus.Failure;
 			}
 
-			public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext)
+			public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext, out Exception? failureException)
 			{
 				plaintext = null;
-				return CredentialsUnprotectStatus.NotCredentialsContainer;
+				failureException = UnprotectFailureException;
+				return UnprotectStatus;
+			}
+		}
+
+		/// <summary>
+		/// Protector whose protect operation succeeds but whose verification unprotect fails after the
+		/// initial load check, so migration failure paths can be exercised.
+		/// </summary>
+		private sealed class RoundtripFailingProtector : ICredentialsProtector
+		{
+			private int _unprotectCalls;
+
+			public Exception? UnprotectFailureException { get; set; }
+
+			public bool EncryptsAtRest => true;
+
+			public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes, out Exception? failureException)
+			{
+				protectedBytes = new byte[] { 1, 2, 3 };
+				failureException = null;
+				return CredentialsProtectStatus.Success;
+			}
+
+			public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext, out Exception? failureException)
+			{
+				plaintext = null;
+				failureException = null;
+				_unprotectCalls++;
+				if (_unprotectCalls == 1)
+				{
+					return CredentialsUnprotectStatus.NotCredentialsContainer;
+				}
+
+				failureException = UnprotectFailureException;
+				return CredentialsUnprotectStatus.ForeignOrCorruptContainer;
+			}
+		}
+
+		private sealed class CapturingSink : ILogEventSink
+		{
+			private readonly object _gate = new();
+			private readonly List<LogEvent> _events = new();
+
+			public IReadOnlyList<LogEvent> Events
+			{
+				get
+				{
+					lock (_gate)
+					{
+						return _events.ToArray();
+					}
+				}
+			}
+
+			public void Emit(LogEvent logEvent)
+			{
+				lock (_gate)
+				{
+					_events.Add(logEvent);
+				}
 			}
 		}
 
@@ -444,8 +616,9 @@ namespace CatCoreTests
 
 			public void FailNextProtect() => _failNextProtect = true;
 
-			public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes)
+			public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes, out Exception? failureException)
 			{
+				failureException = null;
 				if (_failNextProtect)
 				{
 					_failNextProtect = false;
@@ -461,9 +634,10 @@ namespace CatCoreTests
 				return CredentialsProtectStatus.Success;
 			}
 
-			public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext)
+			public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext, out Exception? failureException)
 			{
 				plaintext = null;
+				failureException = null;
 				var identification = CredentialsContainer.Identify(protectedBytes);
 				if (identification != CredentialsUnprotectStatus.Success)
 				{

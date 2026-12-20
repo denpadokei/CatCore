@@ -88,7 +88,7 @@ namespace CatCore.Azure.Services.Twitch
 			}
 		}
 
-		private static string? ExtractErrorMessage(string responseBody)
+		internal static string? ExtractErrorMessage(string responseBody)
 		{
 			if (string.IsNullOrWhiteSpace(responseBody))
 			{

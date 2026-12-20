@@ -37,9 +37,10 @@ namespace CatCore.Services.Credentials
 		public bool EncryptsAtRest => true;
 
 		/// <inheritdoc />
-		public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes)
+		public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes, out Exception? failureException)
 		{
 			protectedBytes = null;
+			failureException = null;
 			try
 			{
 				var blob = ProtectedData.Protect(plaintext, Entropy, DataProtectionScope.CurrentUser);
@@ -52,18 +53,20 @@ namespace CatCore.Services.Credentials
 				protectedBytes = container;
 				return CredentialsProtectStatus.Success;
 			}
-			catch
+			catch (Exception e)
 			{
 				// Any failure to protect must result in the credentials not being written to disk; callers add
-				// the logging context.
+				// the logging context. Preserve the original exception so operators can diagnose the failure.
+				failureException = e;
 				return CredentialsProtectStatus.Failure;
 			}
 		}
 
 		/// <inheritdoc />
-		public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext)
+		public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext, out Exception? failureException)
 		{
 			plaintext = null;
+			failureException = null;
 			var identification = CredentialsContainer.Identify(protectedBytes);
 			if (identification != CredentialsUnprotectStatus.Success)
 			{
@@ -78,10 +81,12 @@ namespace CatCore.Services.Credentials
 				plaintext = ProtectedData.Unprotect(blob, Entropy, DataProtectionScope.CurrentUser);
 				return CredentialsUnprotectStatus.Success;
 			}
-			catch
+			catch (Exception e)
 			{
 				// Either the container was written under a different Windows account or on a different machine,
-				// or its payload is corrupted. Either way it cannot be unprotected here.
+				// or its payload is corrupted. Either way it cannot be unprotected here; preserve the original
+				// exception for diagnostics without exposing the credential payload.
+				failureException = e;
 				return CredentialsUnprotectStatus.ForeignOrCorruptContainer;
 			}
 		}

@@ -1,3 +1,5 @@
+using System;
+
 namespace CatCore.Services.Credentials
 {
 	/// <summary>
@@ -11,19 +13,21 @@ namespace CatCore.Services.Credentials
 		public bool EncryptsAtRest => false;
 
 		/// <inheritdoc />
-		public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes)
+		public CredentialsProtectStatus TryProtect(byte[] plaintext, out byte[]? protectedBytes, out Exception? failureException)
 		{
 			protectedBytes = plaintext;
+			failureException = null;
 			return CredentialsProtectStatus.Success;
 		}
 
 		/// <inheritdoc />
-		public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext)
+		public CredentialsUnprotectStatus TryUnprotect(byte[] protectedBytes, out byte[]? plaintext, out Exception? failureException)
 		{
 			// This protector never produces containers, but it still recognizes the shared container framing:
 			// a CCRED file written by another platform or account must be preserved by the caller instead of
 			// being mistaken for a legacy plaintext JSON file and overwritten with an empty one.
 			plaintext = null;
+			failureException = null;
 			switch (CredentialsContainer.Identify(protectedBytes))
 			{
 				case CredentialsUnprotectStatus.NotCredentialsContainer:

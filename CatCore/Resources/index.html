@@ -446,6 +446,7 @@
 	const saveButtonElement = document.getElementById("SaveButton");
 
 	let twitchChannelData;
+	let twitchChannelDataAvailable = false;
 	let additionalTwitchChannelsSuggestionsData;
 	let additionalTwitchChannelsAutocompleteInstance;
 
@@ -492,18 +493,23 @@
 	}, 650);
 
 	function GenerateAdditionalTwitchChannel(channel) {
-		return `<li id="TwitchChannel-${channel.ChannelId}" class="collection-item avatar">
-						<img src="${channel.ThumbnailUrl}" alt="${channel.DisplayName}'s profile picture" class="circle z-depth-1">
-						<span class="title">${channel.DisplayName}</span>
-						<p>${channel.LoginName}</p>
+		return `<li id="TwitchChannel-${EscapeHtml(channel.ChannelId)}" class="collection-item avatar">
+						<img src="${EscapeHtml(channel.ThumbnailUrl)}" alt="${EscapeHtml(channel.DisplayName)}'s profile picture" class="circle z-depth-1">
+						<span class="title">${EscapeHtml(channel.DisplayName)}</span>
+						<p>${EscapeHtml(channel.LoginName)}</p>
 						<a class="secondary-content valign-wrapper" style="cursor: pointer">
-							<i onclick="YeetTwitchChannel(event, '${channel.ChannelId}')" class="material-icons">delete</i>
+							<i onclick="YeetTwitchChannel(event, this)" data-channel-id="${EscapeHtml(channel.ChannelId)}" class="material-icons">delete</i>
 						</a>
 					</li>`;
 	}
 
-	function YeetTwitchChannel(event, channelId) {
+	function YeetTwitchChannel(event, element) {
 		event.preventDefault();
+
+		const channelId = element && element.getAttribute ? element.getAttribute("data-channel-id") : null;
+		if (!channelId) {
+			return;
+		}
 
 		// Removes from internal channelData array
 		if (twitchChannelData !== null) {
@@ -514,7 +520,10 @@
 		}
 
 		// Removes from DOM
-		document.getElementById(`TwitchChannel-${channelId}`).remove();
+		const channelElement = document.getElementById(`TwitchChannel-${channelId}`);
+		if (channelElement) {
+			channelElement.remove();
+		}
 	}
 
 	function OnInternalApiStateChanged() {
@@ -596,9 +605,9 @@
 	function ApplyTwitchState(body, applySettings) {
 		function GenerateOwnTwitchChannel(channel, isEnabled) {
 			return `<li class="collection-item avatar">
-						<img src="${channel.ThumbnailUrl}" alt="${channel.DisplayName}'s profile picture" class="circle z-depth-1">
-						<span class="title">${channel.DisplayName} (you)</span>
-						<p>${channel.LoginName}</p>
+						<img src="${EscapeHtml(channel.ThumbnailUrl)}" alt="${EscapeHtml(channel.DisplayName)}'s profile picture" class="circle z-depth-1">
+						<span class="title">${EscapeHtml(channel.DisplayName)} (you)</span>
+						<p>${EscapeHtml(channel.LoginName)}</p>
 						<a class="secondary-content valign-wrapper">
 							<div class="switch">
 								<label>
@@ -627,6 +636,7 @@
 
 		let twitchChannelsHtml = "";
 		twitchChannelData = body["ChannelData"] || [];
+		twitchChannelDataAvailable = body["ChannelDataAvailable"] === true;
 		for (const channel of twitchChannelData) {
 			if (channel["IsSelf"] === true) {
 				twitchChannelsHtml += GenerateOwnTwitchChannel(channel, body["OwnChannelEnabled"]);
@@ -937,6 +947,7 @@
 					ParseFfzEmotes: LookupCurrentValue("ParseFfzEmotes"),
 					ParseTwitchEmotes: LookupCurrentValue("ParseTwitchEmotes"),
 					ParseCheermotes: LookupCurrentValue("ParseCheermotes"),
+					ChannelDataAvailable: twitchChannelDataAvailable
 				})
 			})
 

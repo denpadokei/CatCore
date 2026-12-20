@@ -89,7 +89,13 @@ namespace CatCore.Azure.Http
 				return new FormCollectionReadResult(new NameValueCollection(), FormBodyReadStatus.TooLarge);
 			}
 
-			return new FormCollectionReadResult(HttpUtility.ParseQueryString(new string(buffer, 0, totalRead)), FormBodyReadStatus.Success);
+			var bodyText = new string(buffer, 0, totalRead);
+			if (string.IsNullOrWhiteSpace(bodyText))
+			{
+				return new FormCollectionReadResult(new NameValueCollection(), FormBodyReadStatus.Empty);
+			}
+
+			return new FormCollectionReadResult(HttpUtility.ParseQueryString(bodyText), FormBodyReadStatus.Success);
 		}
 	}
 }
