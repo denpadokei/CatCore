@@ -10,6 +10,7 @@ namespace CatCore.Services.Twitch.Interfaces
 		string? AccessToken { get; }
 		bool HasTokens { get; }
 		bool TokenIsValid { get; }
+		bool TokenIsUsable { get; }
 
 		AuthenticationStatus Status { get; }
 		event Action? OnCredentialsChanged;
@@ -21,15 +22,47 @@ namespace CatCore.Services.Twitch.Interfaces
 		/// </summary>
 		TwitchDeviceAuthorizationInfo? PendingDeviceAuthorization { get; }
 
+		/// <summary>
+		/// Reason why the most recent local authorization did not complete, or <c>null</c>.
+		/// </summary>
+		string? LocalAuthorizationError { get; }
+
 		void Initialize();
 		ValidationResponse? FetchLoggedInUserInfo();
 		Task<ValidationResponse?> FetchLoggedInUserInfoWithRefresh();
+		Task<TwitchAuthStateSnapshot> FetchStateSnapshot();
+		TwitchAuthStateSnapshot FetchCachedStateSnapshot();
 
 		string AuthorizationUrl(string redirectUrl);
-		Task<string> GetLoginUrl(string redirectUrl);
-		Task<string?> GetTokensByAuthorizationCode(string authorizationCode, string redirectUrl);
+		Task<string?> GetLoginUrl(string redirectUrl);
+		bool ReportAuthorizationErrorForPendingState(string? state, string? message);
+		Task<string?> GetTokensByAuthorizationCode(string authorizationCode, string redirectUrl, string? state);
 		Task<ValidationResponse?> ValidateAccessToken(TwitchCredentials credentials, bool resetDataOnFailure = true);
 		Task<bool> RefreshTokens(bool force = false);
 		Task<bool> RevokeTokens();
+	}
+
+	/// <summary>
+	/// Consistent snapshot of the Twitch authorization state exposed by the local portal.
+	/// </summary>
+	internal readonly struct TwitchAuthStateSnapshot
+	{
+		public bool TokenIsValid { get; }
+		public bool TokenIsUsable { get; }
+		public ValidationResponse? LoggedInUser { get; }
+		public TwitchDeviceAuthorizationInfo? PendingDeviceAuthorization { get; }
+		public string? LocalAuthorizationError { get; }
+		public bool ValidationPending { get; }
+
+		public TwitchAuthStateSnapshot(bool tokenIsValid, bool tokenIsUsable, ValidationResponse? loggedInUser, TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization,
+			string? localAuthorizationError, bool validationPending)
+		{
+			TokenIsValid = tokenIsValid;
+			TokenIsUsable = tokenIsUsable;
+			LoggedInUser = loggedInUser;
+			PendingDeviceAuthorization = pendingDeviceAuthorization;
+			LocalAuthorizationError = localAuthorizationError;
+			ValidationPending = validationPending;
+		}
 	}
 }

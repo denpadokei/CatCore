@@ -23,11 +23,18 @@ namespace CatCore.Models.Api.Responses
 		public string? LocalAuthorizationUserCode { get; }
 		public string? LocalAuthorizationVerificationUri { get; }
 		public DateTimeOffset? LocalAuthorizationExpiresAt { get; }
+		public string? LocalAuthorizationError { get; }
+
+		public bool ChannelDataAvailable { get; }
+		public bool SessionValidationPending { get; }
 
 		public TwitchStateResponseDto(bool isValid, ValidationResponse? loggedInUser, IEnumerable<UserData>? channelData, TwitchConfig twitchConfig,
-			TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization = null)
+			TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization = null, string? localAuthorizationError = null, bool channelDataAvailable = true,
+			bool sessionValidationPending = false)
 		{
 			LoggedIn = isValid;
+			ChannelDataAvailable = channelDataAvailable;
+			SessionValidationPending = sessionValidationPending;
 
 			OwnChannelEnabled = twitchConfig.OwnChannelEnabled;
 			ChannelData = channelData?
@@ -45,6 +52,7 @@ namespace CatCore.Models.Api.Responses
 			LocalAuthorizationUserCode = pendingDeviceAuthorization?.UserCode;
 			LocalAuthorizationVerificationUri = pendingDeviceAuthorization?.VerificationUri;
 			LocalAuthorizationExpiresAt = pendingDeviceAuthorization?.ExpiresAt;
+			LocalAuthorizationError = localAuthorizationError;
 		}
 	}
 }

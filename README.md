@@ -38,6 +38,23 @@ the library or sent to a server:
   CatCore is not running at all.
 - The portal shows the login code, and once you return to the portal it picks up the completed login
   automatically, without a second click.
+- The sign-in service receives the authorization code and refresh token in the POST body, not in the
+  request URL, so they do not end up in reverse-proxy or request-log URLs.
+- Because of that contract change, deploy the Azure Functions before distributing a client build that
+  uses it. The functions still accept the old query parameters, so older clients keep working.
+
+> **Token storage:** On Windows, CatCore stores credentials in a `CCRED` container protected with
+> Windows DPAPI in the `CurrentUser` scope, so the file is bound to the current Windows account and
+> machine and is not portable across accounts or machines. Existing plaintext credentials files are
+> migrated automatically to the protected container on Windows. On Linux and macOS, credentials are
+> stored as plain JSON with best-effort owner-only file permissions, so their protection relies on the
+> permissions of the data folder and your user account. Locally obtained refresh tokens can be renewed
+> without a client secret, so keep the data folder private and do not share it.
+
+The local portal's login and logout endpoints only accept `POST` requests, and the settings update
+endpoints (`POST /api/twitch/state` and `POST /api/global/state`) require the portal's per-startup
+CSRF token in the `X-CSRF-Token` header just like login/logout (the embedded portal page sends it
+back automatically). Reading state (`GET`) stays open.
 
 Tokens that were obtained through the sign-in service before the fallback stay valid. When the service is
 unreachable, CatCore also tries to refresh those locally; if Twitch rejects that (because they belong to

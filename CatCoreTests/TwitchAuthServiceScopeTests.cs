@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using CatCore;
+using CatCore.Services.Credentials;
 using CatCore.Services.Interfaces;
 using CatCore.Services.Twitch;
 using FluentAssertions;
@@ -11,12 +13,14 @@ namespace CatCoreTests
 	/// <summary>
 	/// Tests for the authorization scope handling of the Twitch auth service.
 	/// </summary>
-	public class TwitchAuthServiceScopeTests
+	public class TwitchAuthServiceScopeTests : IDisposable
 	{
-		private static TwitchAuthService CreateAuthService()
+		private readonly string _dataPath = Path.Combine(Path.GetTempPath(), "CatCoreTests-" + Guid.NewGuid().ToString("N"));
+
+		private TwitchAuthService CreateAuthService()
 		{
 			var logger = new LoggerConfiguration().CreateLogger();
-			return new TwitchAuthService(logger, new TestKittenPathProvider(), new TestConstants(), new Version(2, 0, 0));
+			return new TwitchAuthService(logger, new TestKittenPathProvider(_dataPath), new TestConstants(), new Version(2, 0, 0), new PlaintextCredentialsProtector());
 		}
 
 		[Fact]
@@ -59,9 +63,29 @@ namespace CatCoreTests
 			url.Should().Contain("channel:moderate");
 		}
 
+		public void Dispose()
+		{
+			try
+			{
+				if (Directory.Exists(_dataPath))
+				{
+					Directory.Delete(_dataPath, recursive: true);
+				}
+			}
+			catch (IOException)
+			{
+				// Best effort cleanup only.
+			}
+		}
+
 		private sealed class TestKittenPathProvider : IKittenPathProvider
 		{
-			public string DataPath => System.IO.Path.GetTempPath();
+			public string DataPath { get; }
+
+			public TestKittenPathProvider(string dataPath)
+			{
+				DataPath = dataPath;
+			}
 		}
 
 		private sealed class TestConstants : ConstantsBase

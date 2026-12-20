@@ -9,6 +9,7 @@
 	<!--Let browser know website is optimized for mobile-->
 	<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
 	<meta charset="UTF-8">
+	<meta id="catcore-csrf-token" name="catcore-csrf-token" content="{csrfToken}"/>
 	<style>
 		html, body {
 			height: 100%;
@@ -195,11 +196,11 @@
 						</div>
 						<div class="row">
 							<a id="twitch-login-button" class="waves-effect waves-light btn twitch-button"
-							   href="/api/twitch/login">
+							   href="#" onclick="LoginOnTwitch(event)">
 								Login on Twitch
 							</a>
 							<a id="twitch-logout-button" class="waves-effect waves-light btn red darken-1 hide"
-							   href="/api/twitch/logout">
+							   href="#" onclick="LogoutFromTwitch(event)">
 								Logout from Twitch
 							</a>
 						</div>
@@ -445,6 +446,10 @@
 	const saveButtonElement = document.getElementById("SaveButton");
 
 	let twitchChannelData;
+	let twitchChannelDataAvailable = false;
+	let twitchChannelDataDirty = false;
+	let twitchChannelChangeListenerAttached = false;
+	let twitchLoggedIn = false;
 	let additionalTwitchChannelsSuggestionsData;
 	let additionalTwitchChannelsAutocompleteInstance;
 
@@ -481,7 +486,8 @@
 			additionalTwitchChannelsSuggestionsData = (await response.json()).filter(ch => !existingChannelIds.includes(ch.ChannelId)
 				&& (ch.LoginName.startsWith(currentInput.toLowerCase()) || ch.DisplayName.startsWith(currentInput)));
 
-			additionalTwitchChannelsAutocompleteInstance.updateData(additionalTwitchChannelsSuggestionsData.reduce((a, x) => ({...a, [`${x.DisplayName} (${x.LoginName})`]: x.ThumbnailUrl}), {}));
+			additionalTwitchChannelsAutocompleteInstance.updateData(additionalTwitchChannelsSuggestionsData.reduce((a, x) => (
+				{...a, [`${EscapeHtml(x.DisplayName)} (${EscapeHtml(x.LoginName)})`]: EscapeHtml(x.ThumbnailUrl)}), {}));
 			additionalTwitchChannelsAutocompleteInstance.open();
 		} catch (ex) {
 			console.error(ex);
@@ -491,18 +497,25 @@
 	}, 650);
 
 	function GenerateAdditionalTwitchChannel(channel) {
-		return `<li id="TwitchChannel-${channel.ChannelId}" class="collection-item avatar">
-						<img src="${channel.ThumbnailUrl}" alt="${channel.DisplayName}'s profile picture" class="circle z-depth-1">
-						<span class="title">${channel.DisplayName}</span>
-						<p>${channel.LoginName}</p>
+		return `<li id="TwitchChannel-${EscapeHtml(channel.ChannelId)}" class="collection-item avatar">
+						<img src="${EscapeHtml(channel.ThumbnailUrl)}" alt="${EscapeHtml(channel.DisplayName)}'s profile picture" class="circle z-depth-1">
+						<span class="title">${EscapeHtml(channel.DisplayName)}</span>
+						<p>${EscapeHtml(channel.LoginName)}</p>
 						<a class="secondary-content valign-wrapper" style="cursor: pointer">
-							<i onclick="YeetTwitchChannel(event, '${channel.ChannelId}')" class="material-icons">delete</i>
+							<i onclick="YeetTwitchChannel(event, this)" data-channel-id="${EscapeHtml(channel.ChannelId)}" class="material-icons">delete</i>
 						</a>
 					</li>`;
 	}
 
-	function YeetTwitchChannel(event, channelId) {
+	function YeetTwitchChannel(event, element) {
 		event.preventDefault();
+
+		const channelId = element && element.getAttribute ? element.getAttribute("data-channel-id") : null;
+		if (!channelId) {
+			return;
+		}
+
+		twitchChannelDataDirty = true;
 
 		// Removes from internal channelData array
 		if (twitchChannelData !== null) {
@@ -513,7 +526,10 @@
 		}
 
 		// Removes from DOM
-		document.getElementById(`TwitchChannel-${channelId}`).remove();
+		const channelElement = document.getElementById(`TwitchChannel-${channelId}`);
+		if (channelElement) {
+			channelElement.remove();
+		}
 	}
 
 	function OnInternalApiStateChanged() {
@@ -527,6 +543,16 @@
 
 	// Loading state
 	async function OnLoad() {
+		var currentSearch = (window.location && window.location.search) || "";
+		if (currentSearch.indexOf("twitchLogoutError=revoke_failed") !== -1) {
+			M.toast({html: "Logged out locally, but Twitch could not revoke the token. Please try again.", displayLength: 8000});
+			if (window.history && window.history.replaceState && window.URL && window.URLSearchParams) {
+				const cleanUrl = new URL(window.location.href);
+				cleanUrl.searchParams.delete("twitchLogoutError");
+				window.history.replaceState(null, document.title, cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+			}
+		}
+
 		await Promise.all([LoadTwitchState(), LoadGlobalState()]);
 
 		let twitchChannelsAutocomplete = document.getElementById("additionalchannel-input");
@@ -537,6 +563,7 @@
 				const loginName = autocompleteCellLabelText.slice(autocompleteCellLabelText.indexOf(' (') + 2, -1); // Extract login name from label... I know... it's a hacky work-around...
 				const channelToAdd = additionalTwitchChannelsSuggestionsData.find(ch => ch.LoginName === loginName);
 				twitchChannelData.push(channelToAdd);
+				twitchChannelDataDirty = true;
 				document.getElementById("twitch-channels").innerHTML += GenerateAdditionalTwitchChannel(channelToAdd);
 
 				additionalTwitchChannelsAutocompleteInstance.el.value = "";
@@ -545,6 +572,21 @@
 		});
 
 		additionalTwitchChannelsAutocompleteInstance.el.addEventListener('keyup', requestTwitchChannelSuggestions);
+
+		if (!twitchChannelChangeListenerAttached) {
+			twitchChannelChangeListenerAttached = true;
+			document.getElementById("twitch-channels").addEventListener("change", function (event) {
+				if (event.target && event.target.id === "SelfEnabled") {
+					twitchChannelDataDirty = true;
+				}
+			});
+		}
+	}
+
+	function EscapeHtml(value) {
+		return String(value).replace(/[&<>"']/g, function (character) {
+			return {"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"}[character];
+		});
 	}
 
 	async function LoadTwitchState() {
@@ -555,10 +597,12 @@
 			const response = await fetch("/api/twitch/state");
 			const body = await response.json();
 
+			ShowLocalAuthorizationError(body["LocalAuthorizationError"]);
+
 			ApplyTwitchState(body, true);
 
 			ApplyLocalAuthorizationState(body);
-			if (IsLocalAuthorizationPending(body) && body["LoggedIn"] !== true) {
+			if (ShouldContinueLocalAuthorizationPolling(body)) {
 				StartLocalAuthorizationPolling();
 			} else {
 				StopLocalAuthorizationPolling();
@@ -577,9 +621,9 @@
 	function ApplyTwitchState(body, applySettings) {
 		function GenerateOwnTwitchChannel(channel, isEnabled) {
 			return `<li class="collection-item avatar">
-						<img src="${channel.ThumbnailUrl}" alt="${channel.DisplayName}'s profile picture" class="circle z-depth-1">
-						<span class="title">${channel.DisplayName} (you)</span>
-						<p>${channel.LoginName}</p>
+						<img src="${EscapeHtml(channel.ThumbnailUrl)}" alt="${EscapeHtml(channel.DisplayName)}'s profile picture" class="circle z-depth-1">
+						<span class="title">${EscapeHtml(channel.DisplayName)} (you)</span>
+						<p>${EscapeHtml(channel.LoginName)}</p>
 						<a class="secondary-content valign-wrapper">
 							<div class="switch">
 								<label>
@@ -592,7 +636,8 @@
 					</li>`;
 		}
 
-		if (body["LoggedIn"] === true) {
+		twitchLoggedIn = body["LoggedIn"] === true;
+		if (twitchLoggedIn) {
 			document.getElementById("twitch-login-button").classList.add("hide");
 			document.getElementById("twitch-logout-button").classList.remove("hide");
 
@@ -608,6 +653,7 @@
 
 		let twitchChannelsHtml = "";
 		twitchChannelData = body["ChannelData"] || [];
+		twitchChannelDataAvailable = body["ChannelDataAvailable"] === true;
 		for (const channel of twitchChannelData) {
 			if (channel["IsSelf"] === true) {
 				twitchChannelsHtml += GenerateOwnTwitchChannel(channel, body["OwnChannelEnabled"]);
@@ -619,6 +665,7 @@
 		document.getElementById("twitch-channels").innerHTML = twitchChannelsHtml;
 
 		if (applySettings === true) {
+			twitchChannelDataDirty = false;
 			HandleStateResponse(body);
 		}
 	}
@@ -626,15 +673,91 @@
 	// Local (device code) Twitch authorization fallback
 	const localAuthorizationPollIntervalMs = 3000;
 	const localAuthorizationMaxPollFailures = 5;
+	const localAuthorizationMaxCompletionPolls = 25;
+	const localAuthorizationMaxSessionValidationPolls = 25;
 	let localAuthorizationPollTimer = null;
 	let localAuthorizationPollFailures = 0;
+	let lastDisplayedLocalAuthorizationError = null;
+	let localAuthorizationPendingObserved = false;
+	let localAuthorizationCompletionPolls = 0;
+	let localAuthorizationSessionValidationPolls = 0;
+	let localAuthorizationSessionValidationCapWarned = false;
 
 	function IsEmptyString(value) {
 		return value === null || value === undefined || String(value).trim().length === 0;
 	}
 
+	function ShowLocalAuthorizationError(error) {
+		if (IsEmptyString(error)) {
+			lastDisplayedLocalAuthorizationError = null;
+			return;
+		}
+
+		if (error === lastDisplayedLocalAuthorizationError) {
+			return;
+		}
+
+		lastDisplayedLocalAuthorizationError = error;
+		M.toast({html: "The Twitch login did not complete: " + EscapeHtml(error), displayLength: 8000});
+	}
+
 	function IsLocalAuthorizationPending(body) {
 		return body["LocalAuthorizationPending"] === true;
+	}
+
+	// Keeps polling briefly after a device login completed while the portal is still waiting
+	// for the post-login validation to report the logged-in user. Bounded so it cannot loop
+	// forever when the validation keeps failing.
+	function ShouldContinueLocalAuthorizationPolling(body) {
+		const pending = IsLocalAuthorizationPending(body);
+		const loggedIn = body["LoggedIn"] === true;
+		const hasError = !IsEmptyString(body["LocalAuthorizationError"]);
+		const validationPending = body["SessionValidationPending"] === true;
+
+		if (pending) {
+			localAuthorizationPendingObserved = true;
+			localAuthorizationCompletionPolls = 0;
+			localAuthorizationSessionValidationPolls = 0;
+			localAuthorizationSessionValidationCapWarned = false;
+		}
+
+		if (pending && !loggedIn) {
+			return true;
+		}
+
+		if (validationPending && !loggedIn && !hasError) {
+			localAuthorizationPendingObserved = true;
+			localAuthorizationCompletionPolls = 0;
+			if (localAuthorizationSessionValidationPolls < localAuthorizationMaxSessionValidationPolls) {
+				localAuthorizationSessionValidationPolls++;
+				return true;
+			}
+
+			if (!localAuthorizationSessionValidationCapWarned) {
+				localAuthorizationSessionValidationCapWarned = true;
+				M.toast({html: "Twitch is still validating your session. The page stopped checking automatically; try saving again in a moment or reload.", displayLength: 8000});
+			}
+
+			localAuthorizationPendingObserved = false;
+			return false;
+		}
+
+		localAuthorizationSessionValidationPolls = 0;
+		localAuthorizationSessionValidationCapWarned = false;
+
+		if (!loggedIn && !hasError && localAuthorizationPendingObserved && localAuthorizationCompletionPolls < localAuthorizationMaxCompletionPolls) {
+			localAuthorizationCompletionPolls++;
+			return true;
+		}
+
+		if (loggedIn || hasError) {
+			localAuthorizationPendingObserved = false;
+			localAuthorizationCompletionPolls = 0;
+			localAuthorizationSessionValidationPolls = 0;
+			localAuthorizationSessionValidationCapWarned = false;
+		}
+
+		return false;
 	}
 
 	function ApplyLocalAuthorizationState(body) {
@@ -655,6 +778,69 @@
 		document.getElementById("twitch-local-authorization-code").textContent = code;
 		document.getElementById("twitch-local-authorization-link").href = verificationUri;
 		panel.classList.remove("hide");
+	}
+
+	// Reads the per-startup CSRF token that CatCore injected into the page. State-changing
+	// POST requests must echo it back in the X-CSRF-Token header.
+	function GetCsrfToken() {
+		const metaElement = document.getElementById("catcore-csrf-token");
+		return (metaElement && metaElement.getAttribute("content")) || "";
+	}
+
+	async function LoginOnTwitch(event) {
+		event.preventDefault();
+
+		const loginButton = document.getElementById("twitch-login-button");
+		if (loginButton.classList.contains("disabled")) {
+			return;
+		}
+
+		loginButton.classList.add("disabled");
+
+		try {
+			const response = await fetch('/api/twitch/login', {
+				method: 'POST',
+				headers: {'X-CSRF-Token': GetCsrfToken()}
+			});
+
+			if (!response.ok) {
+				throw new Error("Login failed with status " + response.status);
+			}
+
+			const body = await response.json();
+			if (!body || !body["LoginUrl"]) {
+				throw new Error("The login response did not contain a login URL");
+			}
+
+			// The server answers with the login URL because the browser cannot follow a
+			// cross-origin redirect to Twitch from a fetch request.
+			window.location.href = body["LoginUrl"];
+		} catch (ex) {
+			loginButton.classList.remove("disabled");
+			M.toast({html: "Could not start the Twitch login. Please try again."});
+			console.error(ex);
+		}
+	}
+
+	async function LogoutFromTwitch(event) {
+		event.preventDefault();
+
+		try {
+			const response = await fetch('/api/twitch/logout', {
+				method: 'POST',
+				headers: {'X-CSRF-Token': GetCsrfToken()}
+			});
+			if (!response.ok) {
+				throw new Error("Logout failed with status " + response.status);
+			}
+
+			// Navigate to the response URL so the portal's OnLoad shows the
+			// twitchLogoutError=revoke_failed warning (a reload here would discard the toast).
+			window.location.href = response.url || "/";
+		} catch (ex) {
+			M.toast({html: "Could not log out of Twitch. Please try again."});
+			console.error(ex);
+		}
 	}
 
 	function CopyLocalAuthorizationCode() {
@@ -709,10 +895,11 @@
 
 			localAuthorizationPollFailures = 0;
 
+			ShowLocalAuthorizationError(body["LocalAuthorizationError"]);
 			ApplyTwitchState(body, false);
 			ApplyLocalAuthorizationState(body);
 
-			if (IsLocalAuthorizationPending(body) && body["LoggedIn"] !== true) {
+			if (ShouldContinueLocalAuthorizationPolling(body)) {
 				ScheduleLocalAuthorizationPoll();
 			} else {
 				StopLocalAuthorizationPolling();
@@ -794,8 +981,9 @@
 
 	async function SaveTwitchState() {
 		try {
-			await fetch('/api/twitch/state', {
+			const response = await fetch('/api/twitch/state', {
 				method: 'POST',
+				headers: {'X-CSRF-Token': GetCsrfToken()},
 				body: JSON.stringify({
 					SelfEnabled: LookupCurrentValue("SelfEnabled"),
 					AdditionalChannelsData: twitchChannelData
@@ -805,10 +993,24 @@
 					ParseFfzEmotes: LookupCurrentValue("ParseFfzEmotes"),
 					ParseTwitchEmotes: LookupCurrentValue("ParseTwitchEmotes"),
 					ParseCheermotes: LookupCurrentValue("ParseCheermotes"),
+					ChannelDataAvailable: twitchChannelDataAvailable
 				})
 			})
 
-			M.toast({html: "Twitch settings have been saved successfully."})
+			if (!response.ok) {
+				throw new Error("Saving the Twitch settings failed with status " + response.status);
+			}
+
+			const responseBody = await response.json().catch(() => ({}));
+			if (twitchLoggedIn && responseBody && responseBody["ChannelDataUpdated"] === false && twitchChannelDataDirty) {
+				M.toast({html: "Twitch settings were saved, but channel changes were not applied because the Twitch session is not ready. Wait a moment and save again.", displayLength: 8000});
+			} else {
+				if (!responseBody || responseBody["ChannelDataUpdated"] !== false) {
+					twitchChannelDataDirty = false;
+				}
+
+				M.toast({html: "Twitch settings have been saved successfully."})
+			}
 		} catch (ex) {
 			M.toast({html: "Something went wrong while trying to save the Twitch settings. Make sure Beat Saber is still running."});
 			console.error(ex);
@@ -817,14 +1019,19 @@
 
 	async function SaveGlobalState() {
 		try {
-			await fetch('/api/global/state', {
+			const response = await fetch('/api/global/state', {
 				method: 'POST',
+				headers: {'X-CSRF-Token': GetCsrfToken()},
 				body: JSON.stringify({
 					LaunchInternalApiOnStartup: LookupCurrentValue("LaunchInternalApiOnStartup"),
 					LaunchWebPortalOnStartup: LookupCurrentValue("LaunchWebPortalOnStartup"),
 					ParseEmojis: LookupCurrentValue("ParseEmojis")
 				})
 			})
+
+			if (!response.ok) {
+				throw new Error("Saving the global settings failed with status " + response.status);
+			}
 
 			M.toast({html: "Global settings have been saved successfully."})
 		} catch (ex) {
@@ -849,6 +1056,20 @@
 			}
 		}
 	}
+
+	window.addEventListener("pageshow", function (event) {
+		if (!event.persisted) {
+			return;
+		}
+
+		const loginButton = document.getElementById("twitch-login-button");
+		if (loginButton) {
+			loginButton.classList.remove("disabled");
+		}
+
+		LoadTwitchState();
+		LoadGlobalState();
+	});
 
 	OnLoad();
 </script>
