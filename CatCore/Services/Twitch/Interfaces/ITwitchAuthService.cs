@@ -31,6 +31,7 @@ namespace CatCore.Services.Twitch.Interfaces
 		ValidationResponse? FetchLoggedInUserInfo();
 		Task<ValidationResponse?> FetchLoggedInUserInfoWithRefresh();
 		Task<TwitchAuthStateSnapshot> FetchStateSnapshot();
+		TwitchAuthStateSnapshot FetchCachedStateSnapshot();
 
 		string AuthorizationUrl(string redirectUrl);
 		Task<string?> GetLoginUrl(string redirectUrl);
@@ -51,19 +52,17 @@ namespace CatCore.Services.Twitch.Interfaces
 		public ValidationResponse? LoggedInUser { get; }
 		public TwitchDeviceAuthorizationInfo? PendingDeviceAuthorization { get; }
 		public string? LocalAuthorizationError { get; }
+		public bool ValidationPending { get; }
 
-		public TwitchAuthStateSnapshot(bool tokenIsValid, bool tokenIsUsable, ValidationResponse? loggedInUser, TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization, string? localAuthorizationError)
+		public TwitchAuthStateSnapshot(bool tokenIsValid, bool tokenIsUsable, ValidationResponse? loggedInUser, TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization,
+			string? localAuthorizationError, bool validationPending)
 		{
 			TokenIsValid = tokenIsValid;
 			TokenIsUsable = tokenIsUsable;
 			LoggedInUser = loggedInUser;
 			PendingDeviceAuthorization = pendingDeviceAuthorization;
 			LocalAuthorizationError = localAuthorizationError;
-		}
-
-		public TwitchAuthStateSnapshot(bool tokenIsValid, ValidationResponse? loggedInUser, TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization, string? localAuthorizationError)
-			: this(tokenIsValid, tokenIsValid, loggedInUser, pendingDeviceAuthorization, localAuthorizationError)
-		{
+			ValidationPending = validationPending;
 		}
 	}
 }

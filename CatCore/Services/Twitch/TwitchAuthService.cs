@@ -475,6 +475,14 @@ namespace CatCore.Services.Twitch
 				}
 
 				_logger.Information("Running scheduled Twitch token refresh");
+				if (_scopeMismatchDetected)
+				{
+					// Scope mismatch requires re-authorization; do not refresh or schedule retries.
+					CancelForcedRefresh();
+					_consecutiveForcedRefreshFailures = 0;
+					return;
+				}
+
 				bool scheduledOperationSucceeded;
 				if (HasTokens && _loggedInUser == null && !HasPendingPersistence)
 				{
@@ -525,7 +533,9 @@ namespace CatCore.Services.Twitch
 			if (!await _loggedInUserUpdateLocker.WaitAsync(STATE_SNAPSHOT_LOCK_TIMEOUT).ConfigureAwait(false))
 			{
 				_logger.Warning("Timed out waiting to build a consistent Twitch state snapshot; returning cached values");
-				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, FetchLoggedInUserInfo(), FetchRawPendingDeviceAuthorization(), LocalAuthorizationError);
+				var cachedUser = FetchLoggedInUserInfo();
+				var validationPending = HasTokens && (cachedUser == null || _loggedInUser == null);
+				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, cachedUser, FetchRawPendingDeviceAuthorization(), LocalAuthorizationError, validationPending);
 			}
 
 			try
@@ -543,7 +553,28 @@ namespace CatCore.Services.Twitch
 					loggedInUserInfo = await FetchLoggedInUserInfoWithRefreshCore().ConfigureAwait(false);
 				}
 
-				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, loggedInUserInfo, pendingDeviceAuthorization, LocalAuthorizationError);
+				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, loggedInUserInfo, pendingDeviceAuthorization, LocalAuthorizationError, validationPending: false);
+			}
+			finally
+			{
+				_loggedInUserUpdateLocker.Release();
+			}
+		}
+
+		/// <summary>
+		/// Returns the snapshot from cached in-memory state only, without validating, refreshing
+		/// or waiting for an in-flight validation. Callers use it for synchronous portal requests.
+		/// </summary>
+		public TwitchAuthStateSnapshot FetchCachedStateSnapshot()
+		{
+			if (!_loggedInUserUpdateLocker.Wait(0))
+			{
+				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, FetchLoggedInUserInfo(), FetchRawPendingDeviceAuthorization(), LocalAuthorizationError, validationPending: true);
+			}
+
+			try
+			{
+				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, FetchLoggedInUserInfo(), FetchRawPendingDeviceAuthorization(), LocalAuthorizationError, validationPending: false);
 			}
 			finally
 			{
@@ -585,12 +616,35 @@ namespace CatCore.Services.Twitch
 						if (!TokenIsValid)
 						{
 							var refreshed = await RefreshTokens(force: true).ConfigureAwait(false);
-							if (!refreshed && Status != AuthenticationStatus.Unauthorized)
+							if (!refreshed)
 							{
-								ScheduleForcedRefresh(FAILED_REFRESH_RETRY_DELAY);
+								if (Status != AuthenticationStatus.Unauthorized)
+								{
+									ScheduleForcedRefresh(FAILED_REFRESH_RETRY_DELAY);
+								}
+
+								return FetchLoggedInUserInfo();
 							}
+
+							return ResolveLoggedInUserAfterRefreshAttempt();
 						}
 
+						return FetchLoggedInUserInfo();
+					}
+
+					if (_scopeMismatchDetected)
+					{
+						// A scope mismatch requires the user to re-authorize; do not rotate tokens or
+						// schedule recovery work until new credentials are provided.
+						return null;
+					}
+
+					if (validationOutcome == TokenValidationOutcome.TransientFailure && !HasPendingPersistence && TokenIsValid)
+					{
+						// The access token is still usable; do not force a rotation just because
+						// validation is temporarily unavailable. The forced retry runs validation again.
+						_logger.Warning("Twitch token validation failed temporarily while the access token is not near expiry; keeping the current session and scheduling a retry");
+						ScheduleForcedRefresh(FAILED_REFRESH_RETRY_DELAY);
 						return FetchLoggedInUserInfo();
 					}
 
@@ -610,7 +664,7 @@ namespace CatCore.Services.Twitch
 						return null;
 					}
 
-					return FetchLoggedInUserInfo();
+					return ResolveLoggedInUserAfterRefreshAttempt();
 				}
 				catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException || ex is JsonException || ex is NotSupportedException)
 				{
@@ -627,6 +681,19 @@ namespace CatCore.Services.Twitch
 			}
 
 			return null;
+		}
+
+		private ValidationResponse? ResolveLoggedInUserAfterRefreshAttempt()
+		{
+			var loggedInUser = FetchLoggedInUserInfo();
+			if (loggedInUser == null && HasTokens && !HasPendingPersistence && !_scopeMismatchDetected)
+			{
+				// The token pair is usable but no user info is resolved yet; retry validation
+				// instead of waiting for the next scheduled validation or token expiry.
+				ScheduleForcedRefresh(FAILED_REFRESH_RETRY_DELAY);
+			}
+
+			return loggedInUser;
 		}
 
 		public bool ReportAuthorizationErrorForPendingState(string? state, string? message)
@@ -1475,7 +1542,7 @@ namespace CatCore.Services.Twitch
 					return false;
 				}
 
-				if (_loggedInUser != null && Status != AuthenticationStatus.Authenticated)
+				if (_loggedInUser != null && Status != AuthenticationStatus.Authenticated && !_scopeMismatchDetected)
 				{
 					ScheduleForcedRefresh();
 					Status = AuthenticationStatus.Authenticated;
@@ -1634,7 +1701,8 @@ namespace CatCore.Services.Twitch
 						{
 							// The first attempt may have rotated the token pair and only the response
 							// was lost; a permanent-looking status on retry must not force reauthorization.
-							_logger.Warning("Refreshing tokens through the CatCore auth back-end returned permanent-looking status code {StatusCode} after a transport retry; the response may have been lost after rotation, treating it as unavailable", responseMessage.StatusCode);
+							_logger.Warning("Refreshing tokens through the CatCore auth back-end returned permanent-looking status code {StatusCode} after a transport retry; the response may have been lost after rotation, treating it as unavailable and scheduling a retry", responseMessage.StatusCode);
+							ScheduleForcedRefresh(FAILED_REFRESH_RETRY_DELAY);
 							return BackendCallOutcome.Unavailable;
 						}
 

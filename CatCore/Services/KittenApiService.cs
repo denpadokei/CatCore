@@ -238,11 +238,12 @@ namespace CatCore.Services
 					var userInfos = loggedInUserInfo != null
 						? await _twitchChannelManagementService.GetAllChannelsEnriched().ConfigureAwait(false)
 						: null;
-					var channelDataAvailable = loggedInUserInfo != null && userInfos != null && userInfos.Count > 0;
+					var channelDataAvailable = loggedInUserInfo != null && userInfos != null
+						&& userInfos.Any(x => string.Equals(x.UserId, loggedInUserInfo.Value.UserId, StringComparison.Ordinal));
 
 					await JsonSerializer
 						.SerializeAsync(response.OutputStream, new TwitchStateResponseDto(authState.TokenIsUsable && loggedInUserInfo != null, loggedInUserInfo, userInfos, _settingsService.Config.TwitchConfig,
-							authState.PendingDeviceAuthorization, authState.LocalAuthorizationError, channelDataAvailable))
+							authState.PendingDeviceAuthorization, authState.LocalAuthorizationError, channelDataAvailable, authState.ValidationPending))
 						.ConfigureAwait(false);
 
 					return true;
@@ -253,12 +254,13 @@ namespace CatCore.Services
 					}
 
 					var twitchStateRequestDto = await JsonSerializer.DeserializeAsync<TwitchStateRequestDto>(request.InputStream).ConfigureAwait(false);
-					var postAuthState = await _twitchAuthService.FetchStateSnapshot().ConfigureAwait(false);
+					var cachedAuthState = _twitchAuthService.FetchCachedStateSnapshot();
+					var channelDataUpdated = cachedAuthState.TokenIsUsable && cachedAuthState.LoggedInUser != null && cachedAuthState.PendingDeviceAuthorization == null
+					                         && !cachedAuthState.ValidationPending && twitchStateRequestDto.ChannelDataAvailable != false;
 					using (_settingsService.ChangeTransaction())
 					{
 						var twitchConfig = _settingsService.Config.TwitchConfig;
-						if (postAuthState.TokenIsUsable && postAuthState.LoggedInUser != null && postAuthState.PendingDeviceAuthorization == null
-						    && twitchStateRequestDto.ChannelDataAvailable != false)
+						if (channelDataUpdated)
 						{
 							_twitchChannelManagementService.UpdateChannels(twitchStateRequestDto.SelfEnabled, twitchStateRequestDto.AdditionalChannelsData);
 						}
@@ -269,6 +271,9 @@ namespace CatCore.Services
 						twitchConfig.ParseCheermotes = twitchStateRequestDto.ParseCheermotes;
 					}
 
+					response.ContentEncoding = Encoding.UTF8;
+					response.ContentType = "application/json";
+					await JsonSerializer.SerializeAsync(response.OutputStream, new TwitchStateUpdateResponseDto(channelDataUpdated)).ConfigureAwait(false);
 					return true;
 				case "channels" when request.HttpMethod == "GET":
 					var query = request.QueryString["query"];

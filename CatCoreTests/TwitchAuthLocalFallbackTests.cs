@@ -79,6 +79,7 @@ namespace CatCoreTests
 			root.GetProperty("LocalAuthorizationVerificationUri").GetString().Should().Be(DEVICE_VERIFICATION_URI);
 			root.TryGetProperty("LocalAuthorizationExpiresAt", out _).Should().BeTrue();
 			root.GetProperty("ChannelDataAvailable").GetBoolean().Should().BeTrue();
+			root.GetProperty("SessionValidationPending").GetBoolean().Should().BeFalse();
 		}
 
 		[Fact]
@@ -88,6 +89,19 @@ namespace CatCoreTests
 			using (var document = JsonDocument.Parse(JsonSerializer.Serialize(unavailableDto)))
 			{
 				document.RootElement.GetProperty("ChannelDataAvailable").GetBoolean().Should().BeFalse();
+				document.RootElement.GetProperty("SessionValidationPending").GetBoolean().Should().BeFalse();
+			}
+
+			var validationPendingDto = new TwitchStateResponseDto(false, null, null, new TwitchConfig(), sessionValidationPending: true);
+			using (var document = JsonDocument.Parse(JsonSerializer.Serialize(validationPendingDto)))
+			{
+				document.RootElement.GetProperty("SessionValidationPending").GetBoolean().Should().BeTrue();
+			}
+
+			var updateResponse = new TwitchStateUpdateResponseDto(false);
+			using (var document = JsonDocument.Parse(JsonSerializer.Serialize(updateResponse)))
+			{
+				document.RootElement.GetProperty("ChannelDataUpdated").GetBoolean().Should().BeFalse();
 			}
 
 			var request = JsonSerializer.Deserialize<TwitchStateRequestDto>(
@@ -833,6 +847,12 @@ namespace CatCoreTests
 				authService.PendingDeviceAuthorization.Should().BeNull();
 				authService.HasTokens.Should().BeTrue();
 
+				// A cached-only snapshot taken while validation holds the update lock is marked pending.
+				var cachedSnapshot = authService.FetchCachedStateSnapshot();
+				cachedSnapshot.ValidationPending.Should().BeTrue();
+				cachedSnapshot.TokenIsUsable.Should().BeTrue();
+				cachedSnapshot.LoggedInUser.Should().BeNull();
+
 				var snapshotTask = authService.FetchStateSnapshot();
 				await Task.Delay(100);
 				snapshotTask.IsCompleted.Should().BeFalse("state must wait for the in-flight validation before exposing the completed login");
@@ -844,6 +864,7 @@ namespace CatCoreTests
 				snapshot.LoggedInUser!.Value.LoginName.Should().Be("tester");
 				snapshot.TokenIsValid.Should().BeTrue();
 				snapshot.LocalAuthorizationError.Should().BeNull();
+				snapshot.ValidationPending.Should().BeFalse();
 			}
 			finally
 			{
@@ -1766,6 +1787,100 @@ namespace CatCoreTests
 
 			var storedCredentials = LoadStoredCredentials();
 			storedCredentials.RefreshToken.Should().Be("old-refresh");
+		}
+
+		[Fact]
+		public void FetchCachedStateSnapshotDoesNotPerformNetworkWork()
+		{
+			SeedCredentials("cached-access", "cached-refresh", DateTimeOffset.Now.AddHours(1), TwitchTokenSources.LocalDeviceCode);
+
+			var handler = new StubHttpMessageHandler((request, _) =>
+				throw new InvalidOperationException("A cached state snapshot must not perform network requests"));
+			var authService = CreateAuthService(handler, null);
+
+			var snapshot = authService.FetchCachedStateSnapshot();
+
+			snapshot.ValidationPending.Should().BeFalse();
+			snapshot.TokenIsValid.Should().BeTrue();
+			snapshot.TokenIsUsable.Should().BeTrue();
+			snapshot.LoggedInUser.Should().BeNull();
+			snapshot.PendingDeviceAuthorization.Should().BeNull();
+			handler.Requests.Should().BeEmpty();
+		}
+
+		[Fact]
+		public async Task TransientValidationWithUsableTokenDoesNotRotateTokens()
+		{
+			SeedCredentials("valid-access", "valid-refresh", DateTimeOffset.Now.AddHours(1), TwitchTokenSources.LocalDeviceCode);
+
+			var validateCalls = 0;
+			var tokenCalls = 0;
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					validateCalls++;
+					return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					tokenCalls++;
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, null);
+
+			var loggedInUser = await authService.FetchLoggedInUserInfoWithRefresh();
+
+			loggedInUser.Should().BeNull();
+			validateCalls.Should().Be(1);
+			tokenCalls.Should().Be(0);
+			authService.AccessToken.Should().Be("valid-access");
+			authService.Status.Should().NotBe(AuthenticationStatus.Unauthorized);
+			authService.FetchLoggedInUserInfo().Should().BeNull();
+		}
+
+		[Fact]
+		public async Task SuccessfulRefreshWithUnresolvedUserDoesNotRotateAgain()
+		{
+			SeedCredentials("old-access", "old-refresh", DateTimeOffset.Now.AddMinutes(-10), TwitchTokenSources.LocalDeviceCode);
+
+			var validateCalls = 0;
+			var tokenCalls = 0;
+			var handler = new StubHttpMessageHandler((request, _) =>
+			{
+				if (request.RequestUri!.AbsolutePath.EndsWith("/validate", StringComparison.Ordinal))
+				{
+					validateCalls++;
+					return validateCalls == 1
+						? new HttpResponseMessage(HttpStatusCode.Unauthorized)
+						: new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+				}
+
+				if (request.RequestUri.AbsolutePath.EndsWith("/token", StringComparison.Ordinal))
+				{
+					tokenCalls++;
+					return JsonResponse(TokenJson("new-access", "new-refresh"));
+				}
+
+				return new HttpResponseMessage(HttpStatusCode.OK);
+			});
+			var authService = CreateAuthService(handler, null);
+
+			var loggedInUser = await authService.FetchLoggedInUserInfoWithRefresh();
+
+			loggedInUser.Should().BeNull();
+			validateCalls.Should().Be(2);
+			tokenCalls.Should().Be(1);
+			authService.AccessToken.Should().Be("new-access");
+			authService.Status.Should().NotBe(AuthenticationStatus.Unauthorized);
+
+			var storedCredentials = LoadStoredCredentials();
+			storedCredentials.AccessToken.Should().Be("new-access");
+			storedCredentials.RefreshToken.Should().Be("new-refresh");
 		}
 
 		private static string ExtractState(string authorizationUrl)

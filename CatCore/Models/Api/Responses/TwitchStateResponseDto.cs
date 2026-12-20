@@ -26,12 +26,15 @@ namespace CatCore.Models.Api.Responses
 		public string? LocalAuthorizationError { get; }
 
 		public bool ChannelDataAvailable { get; }
+		public bool SessionValidationPending { get; }
 
 		public TwitchStateResponseDto(bool isValid, ValidationResponse? loggedInUser, IEnumerable<UserData>? channelData, TwitchConfig twitchConfig,
-			TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization = null, string? localAuthorizationError = null, bool channelDataAvailable = true)
+			TwitchDeviceAuthorizationInfo? pendingDeviceAuthorization = null, string? localAuthorizationError = null, bool channelDataAvailable = true,
+			bool sessionValidationPending = false)
 		{
 			LoggedIn = isValid;
 			ChannelDataAvailable = channelDataAvailable;
+			SessionValidationPending = sessionValidationPending;
 
 			OwnChannelEnabled = twitchConfig.OwnChannelEnabled;
 			ChannelData = channelData?

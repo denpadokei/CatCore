@@ -655,12 +655,14 @@
 	// Local (device code) Twitch authorization fallback
 	const localAuthorizationPollIntervalMs = 3000;
 	const localAuthorizationMaxPollFailures = 5;
-	const localAuthorizationMaxCompletionPolls = 10;
+	const localAuthorizationMaxCompletionPolls = 25;
+	const localAuthorizationMaxSessionValidationPolls = 25;
 	let localAuthorizationPollTimer = null;
 	let localAuthorizationPollFailures = 0;
 	let lastDisplayedLocalAuthorizationError = null;
 	let localAuthorizationPendingObserved = false;
 	let localAuthorizationCompletionPolls = 0;
+	let localAuthorizationSessionValidationPolls = 0;
 
 	function IsEmptyString(value) {
 		return value === null || value === undefined || String(value).trim().length === 0;
@@ -691,15 +693,31 @@
 		const pending = IsLocalAuthorizationPending(body);
 		const loggedIn = body["LoggedIn"] === true;
 		const hasError = !IsEmptyString(body["LocalAuthorizationError"]);
+		const validationPending = body["SessionValidationPending"] === true;
 
 		if (pending) {
 			localAuthorizationPendingObserved = true;
 			localAuthorizationCompletionPolls = 0;
+			localAuthorizationSessionValidationPolls = 0;
 		}
 
 		if (pending && !loggedIn) {
 			return true;
 		}
+
+		if (validationPending && !loggedIn && !hasError) {
+			localAuthorizationPendingObserved = true;
+			localAuthorizationCompletionPolls = 0;
+			if (localAuthorizationSessionValidationPolls < localAuthorizationMaxSessionValidationPolls) {
+				localAuthorizationSessionValidationPolls++;
+				return true;
+			}
+
+			localAuthorizationPendingObserved = false;
+			return false;
+		}
+
+		localAuthorizationSessionValidationPolls = 0;
 
 		if (!loggedIn && !hasError && localAuthorizationPendingObserved && localAuthorizationCompletionPolls < localAuthorizationMaxCompletionPolls) {
 			localAuthorizationCompletionPolls++;
@@ -709,6 +727,7 @@
 		if (loggedIn || hasError) {
 			localAuthorizationPendingObserved = false;
 			localAuthorizationCompletionPolls = 0;
+			localAuthorizationSessionValidationPolls = 0;
 		}
 
 		return false;
@@ -955,7 +974,12 @@
 				throw new Error("Saving the Twitch settings failed with status " + response.status);
 			}
 
-			M.toast({html: "Twitch settings have been saved successfully."})
+			const responseBody = await response.json().catch(() => ({}));
+			if (responseBody && responseBody["ChannelDataUpdated"] === false) {
+				M.toast({html: "Twitch settings were saved, but channel changes were not applied because the Twitch session is not ready. Reload and try again.", displayLength: 8000});
+			} else {
+				M.toast({html: "Twitch settings have been saved successfully."})
+			}
 		} catch (ex) {
 			M.toast({html: "Something went wrong while trying to save the Twitch settings. Make sure Beat Saber is still running."});
 			console.error(ex);
