@@ -40,6 +40,7 @@ namespace CatCore.Services.Twitch
 		private static readonly TimeSpan FORCED_REFRESH_OFFSET = TimeSpan.FromMinutes(4);
 		private static readonly TimeSpan FAILED_REFRESH_RETRY_DELAY = TimeSpan.FromMinutes(1);
 		private static readonly TimeSpan LOGIN_RECOVERY_RETRY_DELAY = TimeSpan.FromSeconds(5);
+		private static readonly TimeSpan PENDING_DEVICE_RECHECK_DELAY = TimeSpan.FromSeconds(30);
 		private static readonly TimeSpan STATE_SNAPSHOT_LOCK_TIMEOUT = TimeSpan.FromSeconds(3);
 		private static readonly TimeSpan AUTH_BACKEND_PROBE_TIMEOUT = TimeSpan.FromSeconds(5);
 		private static readonly TimeSpan AUTH_BACKEND_REQUEST_TIMEOUT = TimeSpan.FromSeconds(20);
@@ -506,8 +507,10 @@ namespace CatCore.Services.Twitch
 				if (FetchRawPendingDeviceAuthorization() != null)
 				{
 					// The device poller owns the authorization flow and will publish validated
-					// credentials; do not validate or refresh the previous token pair meanwhile.
-					_logger.Verbose("Skipping scheduled Twitch token recovery because a local device authorization is pending");
+					// credentials; do not validate or refresh the previous token pair meanwhile,
+					// but keep a lightweight recheck scheduled in case the device flow fails.
+					_logger.Verbose("Skipping scheduled Twitch token recovery because a local device authorization is pending; rechecking in {Delay}", PENDING_DEVICE_RECHECK_DELAY.ToString("g"));
+					ScheduleForcedRefresh(PENDING_DEVICE_RECHECK_DELAY);
 					return;
 				}
 
@@ -574,8 +577,7 @@ namespace CatCore.Services.Twitch
 			if (!await _loggedInUserUpdateLocker.WaitAsync(STATE_SNAPSHOT_LOCK_TIMEOUT).ConfigureAwait(false))
 			{
 				_logger.Warning("Timed out waiting to build a consistent Twitch state snapshot; returning cached values");
-				var cachedUser = FetchLoggedInUserInfo();
-				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, cachedUser, FetchRawPendingDeviceAuthorization(), LocalAuthorizationError, IsValidationPending(cachedUser));
+				return CreateCachedStateSnapshot();
 			}
 
 			try

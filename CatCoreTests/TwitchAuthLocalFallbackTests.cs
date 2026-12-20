@@ -2001,6 +2001,22 @@ namespace CatCoreTests
 			var snapshot = await authService.FetchStateSnapshot();
 			snapshot.LoggedInUser.Should().BeNull();
 			snapshot.ValidationPending.Should().BeFalse();
+
+			// Also verify the bounded-lock timeout fallback uses the same rejection filtering.
+			var updateLocker = (SemaphoreSlim)typeof(TwitchAuthService)
+				.GetField("_loggedInUserUpdateLocker", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+				.GetValue(authService)!;
+			updateLocker.Wait();
+			try
+			{
+				var timeoutSnapshot = await authService.FetchStateSnapshot();
+				timeoutSnapshot.LoggedInUser.Should().BeNull();
+				timeoutSnapshot.ValidationPending.Should().BeFalse();
+			}
+			finally
+			{
+				updateLocker.Release();
+			}
 		}
 
 		[Fact]
@@ -2062,6 +2078,12 @@ namespace CatCoreTests
 				validateCalls.Should().Be(1, "scheduled recovery must not validate while a device authorization is pending");
 				tokenCalls.Should().Be(0);
 				authService.PendingDeviceAuthorization.Should().NotBeNull();
+
+				var forcedRefreshSource = (CancellationTokenSource?)typeof(TwitchAuthService)
+					.GetField("_forcedRefreshCancellationTokenSource", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+					.GetValue(authService);
+				forcedRefreshSource.Should().NotBeNull("the skipped recovery must keep a lightweight recheck scheduled");
+				forcedRefreshSource!.IsCancellationRequested.Should().BeFalse();
 			}
 			finally
 			{

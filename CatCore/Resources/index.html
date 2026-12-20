@@ -681,6 +681,7 @@
 	let localAuthorizationPendingObserved = false;
 	let localAuthorizationCompletionPolls = 0;
 	let localAuthorizationSessionValidationPolls = 0;
+	let localAuthorizationSessionValidationCapWarned = false;
 
 	function IsEmptyString(value) {
 		return value === null || value === undefined || String(value).trim().length === 0;
@@ -717,6 +718,7 @@
 			localAuthorizationPendingObserved = true;
 			localAuthorizationCompletionPolls = 0;
 			localAuthorizationSessionValidationPolls = 0;
+			localAuthorizationSessionValidationCapWarned = false;
 		}
 
 		if (pending && !loggedIn) {
@@ -731,11 +733,17 @@
 				return true;
 			}
 
+			if (!localAuthorizationSessionValidationCapWarned) {
+				localAuthorizationSessionValidationCapWarned = true;
+				M.toast({html: "Twitch is still validating your session. The page stopped checking automatically; try saving again in a moment or reload.", displayLength: 8000});
+			}
+
 			localAuthorizationPendingObserved = false;
 			return false;
 		}
 
 		localAuthorizationSessionValidationPolls = 0;
+		localAuthorizationSessionValidationCapWarned = false;
 
 		if (!loggedIn && !hasError && localAuthorizationPendingObserved && localAuthorizationCompletionPolls < localAuthorizationMaxCompletionPolls) {
 			localAuthorizationCompletionPolls++;
@@ -746,6 +754,7 @@
 			localAuthorizationPendingObserved = false;
 			localAuthorizationCompletionPolls = 0;
 			localAuthorizationSessionValidationPolls = 0;
+			localAuthorizationSessionValidationCapWarned = false;
 		}
 
 		return false;
@@ -994,7 +1003,7 @@
 
 			const responseBody = await response.json().catch(() => ({}));
 			if (twitchLoggedIn && responseBody && responseBody["ChannelDataUpdated"] === false && twitchChannelDataDirty) {
-				M.toast({html: "Twitch settings were saved, but channel changes were not applied because the Twitch session is not ready. Reload and try again.", displayLength: 8000});
+				M.toast({html: "Twitch settings were saved, but channel changes were not applied because the Twitch session is not ready. Wait a moment and save again.", displayLength: 8000});
 			} else {
 				if (!responseBody || responseBody["ChannelDataUpdated"] !== false) {
 					twitchChannelDataDirty = false;
