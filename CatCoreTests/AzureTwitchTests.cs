@@ -17,6 +17,16 @@ using Xunit;
 
 namespace CatCoreTests
 {
+	/// <summary>
+	/// Serializes tests that temporarily mutate process-wide environment variables so other test
+	/// collections cannot observe the scoped values concurrently.
+	/// </summary>
+	[CollectionDefinition("AzureEnvironment", DisableParallelization = true)]
+	public class AzureEnvironmentCollection
+	{
+	}
+
+	[Collection("AzureEnvironment")]
 	public class AzureTwitchTests
 	{
 		[Fact]

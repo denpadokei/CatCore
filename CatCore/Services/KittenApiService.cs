@@ -238,8 +238,11 @@ namespace CatCore.Services
 					var userInfos = loggedInUserInfo != null
 						? await _twitchChannelManagementService.GetAllChannelsEnriched().ConfigureAwait(false)
 						: null;
-					var channelDataAvailable = loggedInUserInfo != null && userInfos != null
-						&& userInfos.Any(x => string.Equals(x.UserId, loggedInUserInfo.Value.UserId, StringComparison.Ordinal));
+					var expectedChannelIds = loggedInUserInfo != null
+						? _twitchChannelManagementService.GetAllActiveChannelIds(true)
+						: null;
+					var channelDataAvailable = loggedInUserInfo != null
+						&& AreAllExpectedChannelsAvailable(expectedChannelIds, userInfos?.Select(x => x.UserId));
 
 					await JsonSerializer
 						.SerializeAsync(response.OutputStream, new TwitchStateResponseDto(authState.TokenIsUsable && loggedInUserInfo != null, loggedInUserInfo, userInfos, _settingsService.Config.TwitchConfig,
@@ -380,6 +383,23 @@ namespace CatCore.Services
 				request.HttpMethod, request.Url.AbsolutePath);
 			response.StatusCode = (int)HttpStatusCode.Forbidden;
 			return true;
+		}
+
+		internal static bool AreAllExpectedChannelsAvailable(IEnumerable<string>? expectedChannelIds, IEnumerable<string>? presentUserIds)
+		{
+			if (expectedChannelIds == null || presentUserIds == null)
+			{
+				return false;
+			}
+
+			var expectedIds = expectedChannelIds.ToList();
+			if (expectedIds.Count == 0)
+			{
+				return false;
+			}
+
+			var presentIds = new HashSet<string>(presentUserIds, StringComparer.Ordinal);
+			return expectedIds.All(presentIds.Contains);
 		}
 
 		private static string DecodeQueryValue(string value)

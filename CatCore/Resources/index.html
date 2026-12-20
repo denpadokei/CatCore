@@ -447,6 +447,9 @@
 
 	let twitchChannelData;
 	let twitchChannelDataAvailable = false;
+	let twitchChannelDataDirty = false;
+	let twitchChannelChangeListenerAttached = false;
+	let twitchLoggedIn = false;
 	let additionalTwitchChannelsSuggestionsData;
 	let additionalTwitchChannelsAutocompleteInstance;
 
@@ -483,7 +486,8 @@
 			additionalTwitchChannelsSuggestionsData = (await response.json()).filter(ch => !existingChannelIds.includes(ch.ChannelId)
 				&& (ch.LoginName.startsWith(currentInput.toLowerCase()) || ch.DisplayName.startsWith(currentInput)));
 
-			additionalTwitchChannelsAutocompleteInstance.updateData(additionalTwitchChannelsSuggestionsData.reduce((a, x) => ({...a, [`${x.DisplayName} (${x.LoginName})`]: x.ThumbnailUrl}), {}));
+			additionalTwitchChannelsAutocompleteInstance.updateData(additionalTwitchChannelsSuggestionsData.reduce((a, x) => (
+				{...a, [`${EscapeHtml(x.DisplayName)} (${EscapeHtml(x.LoginName)})`]: EscapeHtml(x.ThumbnailUrl)}), {}));
 			additionalTwitchChannelsAutocompleteInstance.open();
 		} catch (ex) {
 			console.error(ex);
@@ -510,6 +514,8 @@
 		if (!channelId) {
 			return;
 		}
+
+		twitchChannelDataDirty = true;
 
 		// Removes from internal channelData array
 		if (twitchChannelData !== null) {
@@ -557,6 +563,7 @@
 				const loginName = autocompleteCellLabelText.slice(autocompleteCellLabelText.indexOf(' (') + 2, -1); // Extract login name from label... I know... it's a hacky work-around...
 				const channelToAdd = additionalTwitchChannelsSuggestionsData.find(ch => ch.LoginName === loginName);
 				twitchChannelData.push(channelToAdd);
+				twitchChannelDataDirty = true;
 				document.getElementById("twitch-channels").innerHTML += GenerateAdditionalTwitchChannel(channelToAdd);
 
 				additionalTwitchChannelsAutocompleteInstance.el.value = "";
@@ -565,6 +572,15 @@
 		});
 
 		additionalTwitchChannelsAutocompleteInstance.el.addEventListener('keyup', requestTwitchChannelSuggestions);
+
+		if (!twitchChannelChangeListenerAttached) {
+			twitchChannelChangeListenerAttached = true;
+			document.getElementById("twitch-channels").addEventListener("change", function (event) {
+				if (event.target && event.target.id === "SelfEnabled") {
+					twitchChannelDataDirty = true;
+				}
+			});
+		}
 	}
 
 	function EscapeHtml(value) {
@@ -620,7 +636,8 @@
 					</li>`;
 		}
 
-		if (body["LoggedIn"] === true) {
+		twitchLoggedIn = body["LoggedIn"] === true;
+		if (twitchLoggedIn) {
 			document.getElementById("twitch-login-button").classList.add("hide");
 			document.getElementById("twitch-logout-button").classList.remove("hide");
 
@@ -648,6 +665,7 @@
 		document.getElementById("twitch-channels").innerHTML = twitchChannelsHtml;
 
 		if (applySettings === true) {
+			twitchChannelDataDirty = false;
 			HandleStateResponse(body);
 		}
 	}
@@ -975,9 +993,13 @@
 			}
 
 			const responseBody = await response.json().catch(() => ({}));
-			if (responseBody && responseBody["ChannelDataUpdated"] === false) {
+			if (twitchLoggedIn && responseBody && responseBody["ChannelDataUpdated"] === false && twitchChannelDataDirty) {
 				M.toast({html: "Twitch settings were saved, but channel changes were not applied because the Twitch session is not ready. Reload and try again.", displayLength: 8000});
 			} else {
+				if (!responseBody || responseBody["ChannelDataUpdated"] !== false) {
+					twitchChannelDataDirty = false;
+				}
+
 				M.toast({html: "Twitch settings have been saved successfully."})
 			}
 		} catch (ex) {

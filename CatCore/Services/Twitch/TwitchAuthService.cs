@@ -430,7 +430,7 @@ namespace CatCore.Services.Twitch
 				previousCancellationTokenSource = _forcedRefreshCancellationTokenSource;
 				cancellationTokenSource = new CancellationTokenSource();
 				_forcedRefreshCancellationTokenSource = cancellationTokenSource;
-				_forcedRefreshTask = Task.Run(() => RunForcedRefreshSchedule(delay, cancellationTokenSource.Token));
+				_forcedRefreshTask = Task.Run(() => RunForcedRefreshSchedule(delay, cancellationTokenSource));
 				_ = _forcedRefreshTask.ContinueWith(t =>
 				{
 					if (t.IsFaulted && t.Exception != null)
@@ -465,8 +465,27 @@ namespace CatCore.Services.Twitch
 			// IsCancellationRequested on exit.
 		}
 
-		private async Task RunForcedRefreshSchedule(TimeSpan delay, CancellationToken cancellationToken)
+		private void CancelForcedRefreshIfCurrent(CancellationTokenSource cancellationTokenSource)
 		{
+			lock (_forcedRefreshStateLock)
+			{
+				if (!ReferenceEquals(_forcedRefreshCancellationTokenSource, cancellationTokenSource))
+				{
+					// A newer schedule replaced this task's source; leave it untouched.
+					return;
+				}
+
+				_forcedRefreshCancellationTokenSource = null;
+				_forcedRefreshTask = null;
+			}
+
+			cancellationTokenSource.Cancel();
+			// Do not dispose here: the task may still be reading IsCancellationRequested on exit.
+		}
+
+		private async Task RunForcedRefreshSchedule(TimeSpan delay, CancellationTokenSource cancellationTokenSource)
+		{
+			var cancellationToken = cancellationTokenSource.Token;
 			try
 			{
 				if (delay > TimeSpan.Zero)
@@ -477,9 +496,18 @@ namespace CatCore.Services.Twitch
 				_logger.Information("Running scheduled Twitch token refresh");
 				if (_scopeMismatchDetected)
 				{
-					// Scope mismatch requires re-authorization; do not refresh or schedule retries.
-					CancelForcedRefresh();
+					// Scope mismatch requires re-authorization; do not refresh or schedule retries,
+					// and only cancel if this task still owns the current forced-refresh schedule.
+					CancelForcedRefreshIfCurrent(cancellationTokenSource);
 					_consecutiveForcedRefreshFailures = 0;
+					return;
+				}
+
+				if (FetchRawPendingDeviceAuthorization() != null)
+				{
+					// The device poller owns the authorization flow and will publish validated
+					// credentials; do not validate or refresh the previous token pair meanwhile.
+					_logger.Verbose("Skipping scheduled Twitch token recovery because a local device authorization is pending");
 					return;
 				}
 
@@ -525,6 +553,19 @@ namespace CatCore.Services.Twitch
 			return await FetchLoggedInUserInfoWithRefreshCore().ConfigureAwait(false);
 		}
 
+		private bool IsValidationPending(ValidationResponse? loggedInUserInfo)
+		{
+			return HasTokens && loggedInUserInfo == null && !_scopeMismatchDetected && Status != AuthenticationStatus.Unauthorized && string.IsNullOrWhiteSpace(LocalAuthorizationError);
+		}
+
+		private TwitchAuthStateSnapshot CreateCachedStateSnapshot()
+		{
+			var sessionRejected = _scopeMismatchDetected || Status == AuthenticationStatus.Unauthorized;
+			var cachedUser = sessionRejected ? null : FetchLoggedInUserInfo();
+			return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, cachedUser, FetchRawPendingDeviceAuthorization(), LocalAuthorizationError,
+				!sessionRejected && IsValidationPending(cachedUser));
+		}
+
 		public async Task<TwitchAuthStateSnapshot> FetchStateSnapshot()
 		{
 			// Serialize the snapshot with a device-login completion so the state endpoint can never
@@ -534,8 +575,7 @@ namespace CatCore.Services.Twitch
 			{
 				_logger.Warning("Timed out waiting to build a consistent Twitch state snapshot; returning cached values");
 				var cachedUser = FetchLoggedInUserInfo();
-				var validationPending = HasTokens && (cachedUser == null || _loggedInUser == null);
-				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, cachedUser, FetchRawPendingDeviceAuthorization(), LocalAuthorizationError, validationPending);
+				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, cachedUser, FetchRawPendingDeviceAuthorization(), LocalAuthorizationError, IsValidationPending(cachedUser));
 			}
 
 			try
@@ -553,7 +593,7 @@ namespace CatCore.Services.Twitch
 					loggedInUserInfo = await FetchLoggedInUserInfoWithRefreshCore().ConfigureAwait(false);
 				}
 
-				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, loggedInUserInfo, pendingDeviceAuthorization, LocalAuthorizationError, validationPending: false);
+				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, loggedInUserInfo, pendingDeviceAuthorization, LocalAuthorizationError, IsValidationPending(loggedInUserInfo));
 			}
 			finally
 			{
@@ -569,12 +609,12 @@ namespace CatCore.Services.Twitch
 		{
 			if (!_loggedInUserUpdateLocker.Wait(0))
 			{
-				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, FetchLoggedInUserInfo(), FetchRawPendingDeviceAuthorization(), LocalAuthorizationError, validationPending: true);
+				return CreateCachedStateSnapshot();
 			}
 
 			try
 			{
-				return new TwitchAuthStateSnapshot(TokenIsValid, TokenIsUsable, FetchLoggedInUserInfo(), FetchRawPendingDeviceAuthorization(), LocalAuthorizationError, validationPending: false);
+				return CreateCachedStateSnapshot();
 			}
 			finally
 			{
